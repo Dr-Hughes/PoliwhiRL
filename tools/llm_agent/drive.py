@@ -4,7 +4,7 @@
     uv run python -m tools.llm_agent.drive STATE [BUTTON ...] [--to MAP] [--out NAME]
 
 Loads STATE, presses each BUTTON (``up``, ``a``, ``left*7`` = seven presses;
-``""`` or ``noop`` = the no-op action) and/or walks the shortest route to MAP
+no no-op since 2026-10-31) and/or walks the shortest route to MAP
 (``--to ROUTE_31``: re-plans every press, stops when the screen leaves walk
 mode — a battle, a trainer's challenge, a scene — or the map is reached).
 Prints one line per press (map, position, mode, on-screen text, battle,
@@ -74,7 +74,9 @@ def main():
     presses = []
     for b in args.buttons:
         b, _, n = b.partition("*")
-        presses += [("" if b == "noop" else b)] * (int(n) if n else 1)
+        if b in ("noop", ""):
+            sys.exit("noop is no longer in the action set (removed 2026-10-31)")
+        presses += [b] * (int(n) if n else 1)
     for b in presses:
         print(_line(g, b, g.press(b)))
     if args.to:

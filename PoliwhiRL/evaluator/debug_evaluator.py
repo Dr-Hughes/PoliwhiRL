@@ -42,11 +42,12 @@ from PoliwhiRL.environment import PyBoyEnvironment as Env
 from PoliwhiRL.models.PPO import PPOModel
 
 
-# Action index map matches env.actions order in gym_env.py.
-_ACTION_NOOP = 0
-_ACTION_A = 1
-_ACTION_B = 2
-_ACTION_START = 7
+# Buttons by name; "" is the no-op the env still presses internally (it is
+# not in the policy's action set). Integer entries index env.actions.
+_ACTION_NOOP = ""
+_ACTION_A = "a"
+_ACTION_B = "b"
+_ACTION_START = "start"
 
 # Default scripted sequence — what the user asked for: nothing×3, start,
 # nothing×3, B. Exposes menu open + menu close transitions.
@@ -108,10 +109,10 @@ def _run_scripted(config, sequence, folder):
         # enable_record() flips self.record on; the scripted loop will use
         # save_debug_step_img_data() rather than the normal step recorder.
 
-        action_names = env.actions
+        sequence = [a if isinstance(a, str) else env.actions[int(a)] for a in sequence]
         print(
             f"Scripted probe: {len(sequence)} actions = "
-            + " → ".join(f"{i}:{action_names[a]!r}" for i, a in enumerate(sequence))
+            + " → ".join(f"{i}:{a!r}" for i, a in enumerate(sequence))
         )
 
         # Record the initial frame BEFORE any action so the user has a
@@ -119,7 +120,7 @@ def _run_scripted(config, sequence, folder):
         env.save_debug_step_img_data(env.record_folder, outdir=config.get("record_path", "Runs"))
 
         for idx, action in enumerate(sequence):
-            env._handle_action(int(action))
+            env._press(action)
             # Recompute fitness so the reward token in the filename reflects
             # what the reward system *would* assign — useful for spotting
             # accidental reward firings during the probe.
@@ -128,7 +129,7 @@ def _run_scripted(config, sequence, folder):
                 env.record_folder, outdir=config.get("record_path", "Runs")
             )
             print(
-                f"  step {env.steps}: action={action_names[action]!r} " f"reward={env._fitness:.3f}"
+                f"  step {env.steps}: action={action!r} " f"reward={env._fitness:.3f}"
             )
 
         summary_path = env.finalize_debug_run(folder, outdir=config.get("record_path", "Runs"))

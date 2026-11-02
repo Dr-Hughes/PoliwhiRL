@@ -38,6 +38,8 @@ from PoliwhiRL.environment.visit_archive import (
     is_map_rung,
     map_rung_id,
     rung_label,
+    trainer_rung_id,
+    rung_label,
 )
 from PoliwhiRL.environment.domain_reward_balancer import DomainRewardBalancer
 from PoliwhiRL.replay import VecPPOMemory
@@ -104,6 +106,11 @@ _ROLLOUT_DIAG_SERIES = (
     # 0 — so it must always be read alongside the already-persisted
     # rollout_replay_rejected and rollout_kl_rejected series.
     ("accepted_epochs", "rollout_accepted_epochs"),
+    # Auxiliary next-outcome head (PPOTransformer.outcome_head): its loss and
+    # accuracy say whether the encoder has learned what walls, doors, NPCs
+    # and battles do.
+    ("aux_outcome_loss", "rollout_aux_outcome_loss"),
+    ("aux_outcome_acc", "rollout_aux_outcome_acc"),
 )
 
 
@@ -215,6 +222,20 @@ class VecPPOAgent:
             config.get("goexplore_progress_seed_fraction", 0.25)
         )
         self._frontier_index = {}
+        # Seeding yield (2026-10-31): a snapshot's last N seeded episodes,
+        # each True when it added a new cell or a first-ever milestone to
+        # the canonical archive. Seeding weight is scaled by
+        # (1 + productive) / (1 + tries), so a dead end the policy has
+        # already exhausted (Ruins of Alph Inner Chamber held 17 of 108
+        # snapshots in open_world_v4) stops drawing seeds while untried
+        # snapshots keep full weight. 0 disables.
+        self.goexplore_yield_window = int(config.get("goexplore_yield_window", 0))
+        self._frontier_yield = {}
+        self.env_seed_key = [None] * self.num_envs
+        self.env_seed_key_pending = [None] * self.num_envs
+        # Most spatial snapshots one map may hold; 0 = no cap. A big room
+        # of novel cells otherwise fills the pool on cell rarity alone.
+        self.goexplore_pool_per_map_max = int(config.get("goexplore_pool_per_map_max", 0))
         self.spatial_frontier_pool = []
         self.progress_frontier_pool = []
         # Combined persisted/reporting view. Sampling is stratified below.
@@ -274,6 +295,17 @@ class VecPPOAgent:
         self.rc_max_frontier_targets = int(config.get("reverse_curriculum_max_frontier_targets", 2))
         self._honest_map_history = deque(maxlen=self.competence_window)
         self.rc_frontier_targets = []
+        # Dead-end frontier rungs (2026-10-31): a frontier rung whose last N
+        # reverse-curriculum episodes reached it but none added anything new
+        # to the archive leads nowhere new (Ruins of Alph Outside and Route
+        # 36 held both frontier slots in open_world_v4 with seeded success
+        # 8/8). It is retired until the run enters a map it had not entered
+        # when it was retired. 0 disables.
+        self.rc_frontier_exhaust_window = int(
+            config.get("reverse_curriculum_frontier_exhaust_window", 0)
+        )
+        self._rc_frontier_yield = {}
+        self.rc_exhausted = {}
         self.rc_trajectories_per_flag = int(
             config.get("reverse_curriculum_trajectories_per_flag", 8)
         )
@@ -331,6 +363,17 @@ class VecPPOAgent:
         # _THRESHOLD_METRIC_STATE_KEYS and _claim_checkpoint_recordings.
         # Each item: {"metric": "pokedex_owned", "threshold": 6, "title": ...}.
         self._threshold_checkpoints = config.get("threshold_checkpoints", [])
+        # Map / trainer story milestones get first-honest recordings too,
+        # under their configured labels (rung id -> label).
+        self._story_milestone_titles = {}
+        for m in config.get("story_milestones", []) or []:
+            if m.get("type") == "map":
+                rung = map_rung_id(m["map_bank"], m["map_num"])
+            elif m.get("type") == "trainer":
+                rung = trainer_rung_id(m["trainer_class"])
+            else:
+                continue
+            self._story_milestone_titles[rung] = m.get("label") or rung_label(rung)
         # Flag numbers to force a fresh first-honest recording of on this
         # run's next honest fire, even though a (now-stale) recording from
         # an earlier, weaker policy already exists -- see load_model, which
@@ -618,6 +661,7 @@ class VecPPOAgent:
             # Per-episode reverse-curriculum job ([flag, rank, success]) or
             # None, parallel to episode_rewards from this field's introduction.
             "episode_rc_job": [],
+            "episode_milestone_fire_steps": [],
             "episode_npc_talks": [],
             "episode_step_frames": [],
             "episode_capped_steps": [],
@@ -1080,9 +1124,15 @@ class VecPPOAgent:
                     # to all workers at rollout end.
                     visited_cells = info.get("visited_cells") or []
                     visited_maps = info.get("visited_maps") or []
+                    cells_before = self.visit_archive.n_cells_seen()
                     if visited_cells or visited_maps:
                         self.visit_archive.merge_visits(visited_cells, visited_maps)
                         self._archive_dirty = True
+                    # Did this episode add anything run-wide new? (A new
+                    # archive cell, or a first-ever milestone discovery.)
+                    productive = bool(
+                        self.visit_archive.n_cells_seen() > cells_before or info.get("discoveries")
+                    )
                     # Go-Explore: fold this episode's frontier save-states into
                     # the curated pool we seed workers from.
                     env_rc_job = getattr(self, "env_rc_job", None)
@@ -1107,6 +1157,10 @@ class VecPPOAgent:
                         success = int(flag) in fired_flags
                         self._record_rc_outcome(int(flag), int(rank), success)
                         rc_job = [int(flag), int(rank), bool(success)]
+                        if success:
+                            self._record_rc_frontier_yield(int(flag), productive)
+                    if running_seeded and self.env_seed_key[i] is not None:
+                        self._record_frontier_yield(self.env_seed_key[i], productive)
                     if not running_seeded and info.get("truncation_cause") != "corrupt":
                         self._record_honest_checkpoints(
                             info.get("flag_fire_steps") or [],
@@ -1197,6 +1251,9 @@ class VecPPOAgent:
                         ),
                     )
                     self.episode_data.setdefault("episode_rc_job", []).append(rc_job)
+                    self.episode_data.setdefault("episode_milestone_fire_steps", []).append(
+                        [list(e) for e in info.get("milestone_fire_steps") or []]
+                    )
                     self.episode_data.setdefault("episode_npc_talks", []).append(
                         int(event_counts.get("npc_talks", 0))
                     )
@@ -1236,6 +1293,7 @@ class VecPPOAgent:
                     self.env_state_indices[i] = self.env_pending_state_indices[i]
                     if self.goexplore_enabled:
                         self.env_is_seeded[i] = self.env_is_seeded_pending[i]
+                        self.env_seed_key[i] = self.env_seed_key_pending[i]
                         if env_rc_job is not None:
                             env_rc_job[i] = self.env_rc_job_pending[i]
                     self._cycle_env_state(vec_env, i)
@@ -1378,8 +1436,18 @@ class VecPPOAgent:
         progress = [c for c in captures if VecPPOAgent._is_progress_capture(c)]
         spatial_cap = int(getattr(self, "goexplore_spatial_pool_size", self.goexplore_pool_size))
         progress_cap = int(getattr(self, "goexplore_progress_pool_size", 0))
-        self.spatial_frontier_pool = sorted(spatial, key=self._live_count)[:spatial_cap]
-        self.progress_frontier_pool = sorted(progress, key=self._live_count)[:progress_cap]
+        spatial = sorted(spatial, key=self._seed_rank)
+        per_map = int(getattr(self, "goexplore_pool_per_map_max", 0))
+        if per_map > 0:
+            kept, n_map = [], {}
+            for c in spatial:
+                mp = (int(c.get("bank", -1)), int(c.get("num", -1)))
+                if n_map.get(mp, 0) < per_map:
+                    n_map[mp] = n_map.get(mp, 0) + 1
+                    kept.append(c)
+            spatial = kept
+        self.spatial_frontier_pool = spatial[:spatial_cap]
+        self.progress_frontier_pool = sorted(progress, key=self._seed_rank)[:progress_cap]
         self.frontier_pool = self.spatial_frontier_pool + self.progress_frontier_pool
         if grew:
             print(
@@ -1391,6 +1459,26 @@ class VecPPOAgent:
                 f"{sorted(self._live_count(c) for c in self.frontier_pool)[:12]}",
                 flush=True,
             )
+
+    def _yield_factor(self, key):
+        """(1 + productive) / (1 + tries) over the snapshot's recent seeded
+        episodes; 1.0 when untried or when yield tracking is off."""
+        hist = getattr(self, "_frontier_yield", {}).get(key)
+        if not hist:
+            return 1.0
+        return (1.0 + sum(hist)) / (1.0 + len(hist))
+
+    def _seed_rank(self, cap):
+        """Pool ordering, lower = kept and seeded first: live rarity divided
+        by seeding yield."""
+        return (1.0 + self._live_count(cap)) / self._yield_factor(self._frontier_key(cap))
+
+    def _record_frontier_yield(self, key, productive):
+        window = int(getattr(self, "goexplore_yield_window", 0))
+        if window <= 0:
+            return
+        hist = self._frontier_yield.setdefault(key, deque(maxlen=window))
+        hist.append(bool(productive))
 
     def _pick_frontier_snapshot(self):
         """Sample a frontier snapshot, biased toward rarer locations by LIVE
@@ -1406,10 +1494,7 @@ class VecPPOAgent:
             pool = progress
         else:
             pool = spatial or progress
-        weights = np.array(
-            [1.0 / (1.0 + self._live_count(c)) for c in pool],
-            dtype=np.float64,
-        )
+        weights = np.array([1.0 / self._seed_rank(c) for c in pool], dtype=np.float64)
         total = weights.sum()
         if total <= 0:
             return pool[0]
@@ -1531,13 +1616,39 @@ class VecPPOAgent:
                 rung = map_rung_id(bank, num)
                 candidates[rung] = (int(n), map_rates.get(rung, 0.0))
         out = []
+        n_maps = len(self.visit_archive.map_counts())
+        exhausted = getattr(self, "rc_exhausted", {})
+        for rung, maps_then in list(exhausted.items()):
+            if n_maps > maps_then:
+                # The world grew since it was retired; give it another go.
+                del exhausted[rung]
+                self._rc_frontier_yield.pop(rung, None)
         for rung, (n, rate) in candidates.items():
+            if rung in exhausted:
+                continue
             keep = rung in current and rate < self.rc_target_rate
             enter = n >= self.rc_frontier_min_seeded and rate < self.rc_frontier_max_rate
             if keep or enter:
                 out.append((n, rung))
         out.sort(key=lambda t: (-t[0], t[1]))
         return [rung for _, rung in out]
+
+    def _record_rc_frontier_yield(self, rung, productive):
+        """Count one successful reverse-curriculum episode of a frontier
+        rung; retire the rung once a full window of them added nothing new
+        to the archive (see rc_exhausted)."""
+        window = int(getattr(self, "rc_frontier_exhaust_window", 0))
+        if window <= 0 or rung not in (getattr(self, "rc_frontier_targets", []) or []):
+            return
+        hist = self._rc_frontier_yield.setdefault(rung, deque(maxlen=window))
+        hist.append(bool(productive))
+        if len(hist) == window and not any(hist):
+            self.rc_exhausted[rung] = len(self.visit_archive.map_counts())
+            print(
+                f"[ReverseCurriculum] frontier rung {rung_label(rung)} retired: "
+                f"{window} successful seeded episodes found nothing new",
+                flush=True,
+            )
 
     def _rc_available_targets(self):
         return [f for f in self.rc_targets if self.rc_pool.get(f)]
@@ -1739,6 +1850,7 @@ class VecPPOAgent:
         env_is_seeded_pending and promoted alongside env_state_indices."""
         seeded = False
         rc_job = None
+        seed_key = None
         if env_idx >= self.goexplore_probe_workers:
             seeded = bool(self.env_is_seeded[env_idx])
             rc_ready = bool(getattr(self, "rc_enabled", False) and self._rc_available_targets())
@@ -1767,6 +1879,7 @@ class VecPPOAgent:
                     try:
                         vec_env.set_env_state(env_idx, snap["path"], episode_seeded=True)
                         seeded = True
+                        seed_key = self._frontier_key(snap)
                     except Exception as e:
                         print(f"[GoExplore] seed failed env {env_idx}: {e}")
             elif not choose_seed and self.env_is_seeded[env_idx]:
@@ -1777,6 +1890,8 @@ class VecPPOAgent:
                 except Exception as e:
                     print(f"[GoExplore] return-to-start failed env {env_idx}: {e}")
         self.env_is_seeded_pending[env_idx] = seeded
+        if getattr(self, "env_seed_key_pending", None) is not None:
+            self.env_seed_key_pending[env_idx] = seed_key
         if getattr(self, "env_rc_job_pending", None) is not None:
             self.env_rc_job_pending[env_idx] = rc_job
 
@@ -2075,7 +2190,7 @@ class VecPPOAgent:
         # told apart from a collection/replay rejection without the
         # rollout_replay_rejected / rollout_kl_rejected series above.
         for _key, _series in _ROLLOUT_DIAG_SERIES:
-            self.episode_data[_series].append(float(diag.get(_key, float("nan"))))
+            self.episode_data.setdefault(_series, []).append(float(diag.get(_key, float("nan"))))
         self.episode_data["rollout_duration_s"].append(float(duration_s))
         sil = getattr(self, "_last_sil_diag", None) or {}
         self.episode_data.setdefault("rollout_sil_loss", []).append(float(sil.get("sil_loss", 0.0)))
@@ -2147,6 +2262,50 @@ class VecPPOAgent:
             # Central parent-owned claim is the deduplication lock for workers
             # finishing the same checkpoint on the same vector step.
             self.checkpoint_recordings[flag_num] = entry
+            if self.checkpoint_recording_enabled:
+                write_actions_file(actions_path, [action_prefix], metadata=[metadata])
+                jobs.append({"entry": entry, "actions": action_prefix})
+
+        # Map / trainer story milestones: same prefix-to-fire replay as a
+        # flag, keyed by rung id (disjoint from flag numbers).
+        for raw_rung, raw_step in info.get("milestone_fire_steps") or []:
+            rung = int(raw_rung)
+            if rung not in self._story_milestone_titles or rung in self.checkpoint_recordings:
+                continue
+            fire_step = int(raw_step)
+            action_count = max(0, min(fire_step - 1, len(actions)))
+            if action_count == 0:
+                continue
+            action_prefix = list(actions[:action_count])
+            title = self._story_milestone_titles[rung]
+            phase = os.path.join("checkpoints", threshold_checkpoint_slug(title))
+            output_folder = os.path.join(self.config["record_path"], phase)
+            actions_path = os.path.join(output_folder, "actions.steps")
+            metadata = {
+                "rung": rung,
+                "title": title,
+                "episode": self.episode + 1,
+                "rollout": self.total_rollouts,
+                "env": env_idx,
+                "fire_step": fire_step,
+                "action_count": action_count,
+                "seeded": False,
+                "state_index": state_index,
+            }
+            entry = {
+                **metadata,
+                "kind": "milestone",
+                "phase": phase,
+                "actions_path": actions_path,
+                "output_folder": output_folder,
+                "status": ("pending" if self.checkpoint_recording_enabled else "disabled"),
+            }
+            self.checkpoint_recordings[rung] = entry
+            print(
+                f"[Checkpoint] first honest '{title}' at step {fire_step} "
+                f"(episode {self.episode + 1})",
+                flush=True,
+            )
             if self.checkpoint_recording_enabled:
                 write_actions_file(actions_path, [action_prefix], metadata=[metadata])
                 jobs.append({"entry": entry, "actions": action_prefix})
@@ -2234,6 +2393,11 @@ class VecPPOAgent:
                         else rc._episode_max_pokedex_seen
                     )
                     observed = int(current_value) >= int(entry["threshold"])
+                elif kind == "milestone":
+                    observed = any(
+                        int(rung) == int(entry["rung"])
+                        for rung, _step in env.reward_calculator.milestone_fire_step_log
+                    )
                 else:
                     observed = any(
                         int(flag) == int(entry["flag"])
@@ -2308,14 +2472,10 @@ class VecPPOAgent:
                 continue
             actions_path = entry.get("actions_path", "")
             if not os.path.isfile(actions_path):
-                candidate = os.path.join(
-                    self.config["record_path"],
-                    entry.get(
-                        "phase",
-                        os.path.join("checkpoints", checkpoint_slug(entry["flag"])),
-                    ),
-                    "actions.steps",
+                phase = entry.get("phase") or os.path.join(
+                    "checkpoints", checkpoint_slug(entry["flag"])
                 )
+                candidate = os.path.join(self.config["record_path"], phase, "actions.steps")
                 if os.path.isfile(candidate):
                     actions_path = candidate
                     entry["actions_path"] = candidate
@@ -2604,7 +2764,7 @@ class VecPPOAgent:
         return; _sil_train scales them by the live reward scaler. Memories
         are burnt in by _refresh_demo_mems. A file built for a different RAM
         vector is skipped."""
-        from PoliwhiRL.environment.gym_env import RAM_OBS_DIM
+        from PoliwhiRL.environment.gym_env import ACTIONS, RAM_OBS_DIM
 
         L = self.sequence_length
         self._sil_demo_legs = []
@@ -2613,6 +2773,13 @@ class VecPPOAgent:
             d = np.load(path)
             if int(d["ram_dim"]) != RAM_OBS_DIM:
                 print(f"[SIL] skip demo {path}: ram_dim {int(d['ram_dim'])} != {RAM_OBS_DIM}")
+                continue
+            # Action indices are only meaningful against the action set they
+            # were recorded with; demos built before the stamp existed used
+            # the 8-action set with the no-op at index 0.
+            names = tuple(str(a) for a in d["action_names"]) if "action_names" in d else None
+            if names != tuple(ACTIONS):
+                print(f"[SIL] skip demo {path}: action set {names} != {tuple(ACTIONS)}")
                 continue
             rewards = d["rewards"].astype(np.float64)
             returns = np.zeros_like(rewards)
@@ -3062,13 +3229,11 @@ class VecPPOAgent:
                 "ppo_max_grad_norm": _cfg.get("ppo_max_grad_norm", 0.5),
                 "ppo_entropy_coef": _cfg.get("ppo_entropy_coef", self._entropy_coef),
                 "advantage_normalisation": _cfg.get("advantage_normalisation", "rollout"),
-                # RAM-encoder geometry, read off the live module (PPOTransformer
-                # keeps both as attributes); the model builder's own defaults
-                # are the fallbacks. cnn_arch is deliberately NOT recorded: the
-                # legacy CNN and its architecture selection are gone, so there
-                # is nothing to choose between any more.
-                "ram_hidden_dim": int(getattr(_net, "ram_hidden_dim", 192)),
-                "ram_input_norm": bool(getattr(_net, "ram_input_norm", True)),
+                # RAM-encoder width, read off the live module; the model
+                # builder's own default is the fallback.
+                "ram_hidden_dim": int(getattr(_net, "ram_hidden_dim", 128)),
+                "aux_outcome_coef": float(_cfg.get("aux_outcome_coef", 0.1)),
+                "map_id_dropout": float(_cfg.get("map_id_dropout", 0.0)),
                 # Observation resize filter. Hardcoded as Image.BOX in
                 # gym_env.py and NOT a config key — recorded here purely as
                 # provenance, so pre- and post-change runs are distinguishable
@@ -3139,6 +3304,12 @@ class VecPPOAgent:
                 "rc_targets": [int(f) for f in self.rc_targets],
                 "rc_frontier_targets": [int(f) for f in self.rc_frontier_targets],
                 "honest_map_history": [sorted(s) for s in self._honest_map_history],
+                "rc_exhausted": {int(f): int(v) for f, v in self.rc_exhausted.items()},
+                "rc_frontier_yield": {int(f): list(v) for f, v in self._rc_frontier_yield.items()},
+                "frontier_yield": [
+                    [list(k) if isinstance(k, tuple) else k, list(v)]
+                    for k, v in self._frontier_yield.items()
+                ],
             },
         }
         torch.save(info, f"{path}/info.pth")
@@ -3234,6 +3405,16 @@ class VecPPOAgent:
         self.rc_frontier_targets = [int(f) for f in state.get("rc_frontier_targets") or []]
         for maps in state.get("honest_map_history") or []:
             self._honest_map_history.append(set(int(m) for m in maps))
+        self.rc_exhausted.update(
+            {int(f): int(v) for f, v in (state.get("rc_exhausted") or {}).items()}
+        )
+        window = max(1, int(getattr(self, "rc_frontier_exhaust_window", 0)))
+        for f, v in (state.get("rc_frontier_yield") or {}).items():
+            self._rc_frontier_yield[int(f)] = deque((bool(x) for x in v), maxlen=window)
+        window = max(1, int(getattr(self, "goexplore_yield_window", 0)))
+        for k, v in state.get("frontier_yield") or []:
+            key = tuple(k) if isinstance(k, list) else k
+            self._frontier_yield[key] = deque((bool(x) for x in v), maxlen=window)
 
     def warm_start(self, path, reset_value_head=True, archive_path=None):
         """Start a FRESH run (episode 0, new optimiser, empty metrics and
@@ -3506,6 +3687,7 @@ class VecPPOAgent:
                     "rollout_sil_positive_fraction": [],
                     "curriculum_log": [],
                     "episode_rc_job": [],
+                    "episode_milestone_fire_steps": [],
                     "episode_npc_talks": [],
                     "episode_step_frames": [],
                     "episode_capped_steps": [],

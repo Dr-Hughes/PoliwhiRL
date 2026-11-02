@@ -401,9 +401,11 @@ class Game:
     def press(self, button: str) -> dict:
         """One env step. Returns the training tuple plus this step's reward
         broken down by source."""
-        action = self.env.actions.index(button)
+        # "" (the no-op) is not in the action set; it only appears at a
+        # run-resume boundary in recorded runs, as the reset baseline press.
+        action = self.env.actions.index(button) if button else -1
         prev_obs = self.obs
-        obs, reward, done, truncated = self.env.step(action)
+        obs, reward, done, truncated = self.env.step_button(button)
         self.obs = obs
         bd = dict(self.env.reward_calculator.get_episode_breakdown())
         delta = {

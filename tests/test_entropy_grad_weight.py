@@ -22,13 +22,16 @@ import unittest
 
 import torch
 
+from PoliwhiRL.environment.obs_layout import OBS_DIM as RAM_OBS_DIM
 from PoliwhiRL.models.PPO.ppo_model_implementation import PPOModel
 
 
 def _config(entropy_coef):
     return {
         "device": "cpu",
-        "ram_obs_dim": 171,
+        "ram_obs_dim": RAM_OBS_DIM,
+        # The entropy gradient must be the only one: no auxiliary loss.
+        "aux_outcome_coef": 0.0,
         "ppo_learning_rate": 1e-4,
         "ppo_gamma": 0.99,
         "ppo_epsilon": 0.2,
@@ -60,7 +63,7 @@ def _data():
     b, steps = 2, 2
     return {
         "states": torch.randn(b, steps, 3, 8, 8),
-        "ram_states": torch.randn(b, steps, 171),
+        "ram_states": torch.randn(b, steps, RAM_OBS_DIM),
         "actions": torch.zeros(b, steps, dtype=torch.long),
         "old_log_probs": torch.zeros(b, steps),
         "old_values": torch.zeros(b, steps),
@@ -103,7 +106,7 @@ def _diag_data():
     b, steps = 2, 2
     return {
         "states": torch.randn(b, steps, 3, 8, 8, generator=g),
-        "ram_states": torch.randn(b, steps, 171, generator=g),
+        "ram_states": torch.randn(b, steps, RAM_OBS_DIM, generator=g),
         "actions": torch.zeros(b, steps, dtype=torch.long),
         "old_log_probs": torch.zeros(b, steps),
         "old_values": torch.zeros(b, steps),

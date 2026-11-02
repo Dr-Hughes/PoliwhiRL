@@ -15,5 +15,6 @@
     "ppo_clip_value_loss": true,
     "ppo_lr_min": 1e-5,
     "ppo_adam_eps": 1e-5,
-    "ppo_minibatch_size": 128
+    "ppo_minibatch_size": 128,
+    "ppo_kl_segments": 64
 }

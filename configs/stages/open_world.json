@@ -84,7 +84,6 @@
     "step_penalty": 0.0,
     "reward_round_dp": null,
     "frontier_novelty_bonus": 0.5,
-    "frontier_path_fallback": true,
     "run_frontier_enabled": true,
     "run_frontier_rare_rate": 0.15,
     "run_frontier_max_nodes": 8000,

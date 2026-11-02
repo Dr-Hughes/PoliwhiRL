@@ -46,7 +46,14 @@ def _agent_stub(**over):
         count=lambda b, n, x, y: a._live.get((int(b), int(n), int(x), int(y)), 0),
         cell_key=lambda b, n, x, y: (int(b), int(n), int(x), int(y)),
     )
-    for name in ("_pick_frontier_snapshot", "_live_count", "_frontier_key"):
+    for name in (
+        "_pick_frontier_snapshot",
+        "_live_count",
+        "_frontier_key",
+        "_seed_rank",
+        "_yield_factor",
+        "_record_frontier_yield",
+    ):
         setattr(a, name, types.MethodType(getattr(VecPPOAgent, name), a))
     for k, v in over.items():
         setattr(a, k, v)
@@ -106,6 +113,105 @@ def test_stale_common_region_sinks_out_of_pool():
     VecPPOAgent._ingest_frontier_captures(a, [_cap(24, 4, 0), _cap(5, 9, 0)])
     assert len(a.frontier_pool) == 1
     assert (a.frontier_pool[0]["bank"], a.frontier_pool[0]["num"]) == (5, 9)
+
+
+def test_unproductive_snapshot_loses_seeding_weight():
+    # Two equally rare regions; one has been seeded 8 times without adding
+    # anything to the archive (a dead end), the other is untried.
+    a = _agent_stub(goexplore_yield_window=16)
+    a._frontier_yield = {}
+    VecPPOAgent._ingest_frontier_captures(a, [_cap(3, 27, 0), _cap(3, 2, 0)])
+    for _ in range(8):
+        VecPPOAgent._record_frontier_yield(a, (3, 27), False)
+    assert VecPPOAgent._yield_factor(a, (3, 27)) == pytest.approx(1 / 9)
+    assert VecPPOAgent._yield_factor(a, (3, 2)) == 1.0
+    np.random.seed(0)
+    picks = [VecPPOAgent._pick_frontier_snapshot(a)["num"] for _ in range(900)]
+    assert sum(p == 2 for p in picks) > 700  # ~9:1 toward the untried one
+
+
+def test_productive_seeds_keep_weight():
+    a = _agent_stub(goexplore_yield_window=4)
+    a._frontier_yield = {}
+    for productive in (False, True, True, True, True):
+        VecPPOAgent._record_frontier_yield(a, (3, 2), productive)
+    # window of 4 keeps only the last four (all productive)
+    assert VecPPOAgent._yield_factor(a, (3, 2)) == 1.0
+
+
+def test_dead_end_snapshot_evicted_before_fresh_one():
+    a = _agent_stub(goexplore_pool_size=1, goexplore_yield_window=16)
+    a._frontier_yield = {(3, 27): deque([False] * 16)}
+    a._live = {(3, 27): 0, (3, 2): 3}
+    VecPPOAgent._ingest_frontier_captures(a, [_cap(3, 27, 0), _cap(3, 2, 0)])
+    assert [(c["bank"], c["num"]) for c in a.frontier_pool] == [(3, 2)]
+
+
+def test_pool_per_map_cap():
+    a = _agent_stub(
+        goexplore_granularity="cell", goexplore_pool_size=10, goexplore_pool_per_map_max=2
+    )
+    caps = [dict(_cap(3, 27, 0), x=x, y=1) for x in range(5)]
+    caps += [dict(_cap(3, 1, 0), x=x, y=1) for x in range(2)]
+    a._live = {(3, 1, x, 1): 50 for x in range(2)}  # the tower cells are less rare
+    VecPPOAgent._ingest_frontier_captures(a, caps)
+    per_map = {}
+    for c in a.frontier_pool:
+        per_map[(c["bank"], c["num"])] = per_map.get((c["bank"], c["num"]), 0) + 1
+    assert per_map == {(3, 27): 2, (3, 1): 2}
+
+
+def _rc_stub(window=3, maps=40):
+    a = types.SimpleNamespace(
+        rc_frontier_exhaust_window=window,
+        rc_frontier_targets=[],
+        _rc_frontier_yield={},
+        rc_exhausted={},
+        rc_frontier_enabled=True,
+        rc_target_rate=0.6,
+        rc_frontier_min_seeded=10,
+        rc_frontier_max_rate=0.05,
+    )
+    a._maps = {(b, 0): 1 for b in range(maps)}
+    a.visit_archive = types.SimpleNamespace(
+        map_counts=lambda seeded=None: dict(a._maps)
+        if seeded is None
+        else {(3, 22): 50, (10, 3): 40, (3, 1): 30},
+        checkpoint_fire_counts=lambda seeded=False: {},
+    )
+    a._honest_map_rates = lambda: {}
+    for name in ("_record_rc_frontier_yield", "_frontier_rungs"):
+        setattr(a, name, types.MethodType(getattr(VecPPOAgent, name), a))
+    return a
+
+
+def test_dead_end_frontier_rung_retired_and_revived():
+    from PoliwhiRL.environment.visit_archive import map_rung_id
+
+    ruins, tower = map_rung_id(3, 22), map_rung_id(3, 1)
+    a = _rc_stub(window=3)
+    assert a._frontier_rungs({})[:2] == [ruins, map_rung_id(10, 3)]
+    a.rc_frontier_targets = [ruins]
+    a._record_rc_frontier_yield(ruins, False)
+    a._record_rc_frontier_yield(ruins, True)  # one productive breaks the run
+    a._record_rc_frontier_yield(ruins, False)
+    a._record_rc_frontier_yield(ruins, False)
+    assert ruins not in a.rc_exhausted
+    a._record_rc_frontier_yield(ruins, False)
+    assert ruins in a.rc_exhausted
+    assert ruins not in a._frontier_rungs({})
+    assert tower in a._frontier_rungs({})
+    # A newly entered map anywhere re-opens it.
+    a._maps[(99, 1)] = 1
+    assert ruins in a._frontier_rungs({})
+    assert ruins not in a.rc_exhausted
+
+
+def test_rc_yield_ignored_for_non_frontier_targets():
+    a = _rc_stub(window=1)
+    a.rc_frontier_targets = []
+    a._record_rc_frontier_yield(39, False)
+    assert a.rc_exhausted == {}
 
 
 def test_post_event_flag_cannot_replace_precheckpoint_capture():

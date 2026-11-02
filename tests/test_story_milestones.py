@@ -172,12 +172,106 @@ class TestClipCarry(unittest.TestCase):
         self.assertAlmostEqual(bd["delivered_total"], sources + adjustments, places=3)
 
 
+def _battle(bt, cls, map_bank=10, map_num=7):
+    return dict(_vars(map_bank, map_num), battle_type=bt, other_trainer_class=cls, enemy_hp=20)
+
+
+def _trainer_cfg(**overrides):
+    return _cfg(
+        reward_clip=1000,
+        battle_engagement_reward=0.0,
+        battle_win_reward=0.0,
+        first_trainer_battle_reward=0.0,
+        first_trainer_battle_seeded_reward=0.0,
+        story_milestones=[
+            {"type": "trainer", "trainer_class": 1, "label": "Battled Falkner", "reward": 80}
+        ],
+        **overrides,
+    )
+
+
+class TestTrainerMilestone(unittest.TestCase):
+    """First battle against a gym leader's trainer class, won or lost."""
+
+    def test_pays_once_on_leader_battle_start(self):
+        from PoliwhiRL.environment.visit_archive import trainer_rung_id
+
+        rw = Rewards(_trainer_cfg())
+        _run(rw, [_battle(0, 0), _battle(2, 1), _battle(2, 1), _battle(0, 0)])
+        _run(rw, [_battle(2, 1), _battle(0, 0)])  # a rematch the same episode
+        self.assertAlmostEqual(rw.get_episode_breakdown()["checkpoint_honest"], 80.0, places=4)
+        self.assertEqual(rw.milestone_fire_step_log, [[trainer_rung_id(1), 2]])
+
+    def test_other_trainer_classes_do_not_pay(self):
+        rw = Rewards(_trainer_cfg())
+        _run(rw, [_battle(0, 0), _battle(2, 24), _battle(0, 0)])  # Bird Keeper
+        self.assertEqual(rw.get_episode_breakdown()["checkpoint_honest"], 0.0)
+        self.assertEqual(rw.milestone_fire_step_log, [])
+
+    def test_class_byte_arriving_a_step_late_still_counts(self):
+        rw = Rewards(_trainer_cfg())
+        _run(rw, [_battle(0, 0), _battle(2, 0), _battle(2, 1)])
+        self.assertAlmostEqual(rw.get_episode_breakdown()["checkpoint_honest"], 80.0, places=4)
+
+    def test_battle_running_at_episode_start_never_pays(self):
+        rw = Rewards(_trainer_cfg())
+        _run(rw, [_battle(2, 1), _battle(2, 1), _battle(0, 0)])
+        self.assertEqual(rw.get_episode_breakdown()["checkpoint_honest"], 0.0)
+
+    def test_seeded_pays_the_seeded_price(self):
+        rw = Rewards(_trainer_cfg(episode_seeded=True))
+        _run(rw, [_battle(0, 0), _battle(2, 1)])
+        self.assertAlmostEqual(rw.get_episode_breakdown()["checkpoint_seeded"], 10.0, places=4)
+
+    def test_map_milestones_log_their_fire_step(self):
+        from PoliwhiRL.environment.visit_archive import map_rung_id
+
+        rw = Rewards(_cfg(reward_clip=1000))
+        _run(rw, [_vars(10, 7), _vars(10, 7), _vars(3, 37)])
+        self.assertEqual(rw.milestone_fire_step_log, [[map_rung_id(3, 37), 3]])
+
+
+class TestTrainerGoal(unittest.TestCase):
+    """Probe-ladder ``trainer`` goal: reported, never paid."""
+
+    def _goals(self):
+        from PoliwhiRL.environment.goals import GoalsManager
+
+        return GoalsManager(
+            {"goals": [{"type": "trainer", "trainer_class": 1, "label": "Battled Falkner"}]}
+        )
+
+    def test_fires_on_leader_battle_and_reports(self):
+        g = self._goals()
+        self.assertEqual(g.check_trainer_goals(0, 0), 0)
+        self.assertEqual(g.check_trainer_goals(2, 24), 0)
+        self.assertEqual(g.check_trainer_goals(0, 0), 0)
+        self.assertEqual(g.check_trainer_goals(2, 1), 1)
+        self.assertEqual(g.check_trainer_goals(2, 1), 0)
+        self.assertTrue(g.all_goal_thresholds_met())
+        self.assertEqual(g.per_goal_status(), [("Battled Falkner", True)])
+        g.reset_episode_trackers()
+        self.assertEqual(g.per_goal_status(), [("Battled Falkner", False)])
+
+    def test_battle_open_at_episode_start_does_not_count(self):
+        g = self._goals()
+        g.check_trainer_goals(2, 1)
+        self.assertEqual(g.check_trainer_goals(2, 1), 0)
+        self.assertFalse(g.all_goal_thresholds_met())
+
+
 class TestOpenWorldConfig(unittest.TestCase):
     def test_milestones_and_continuation_state_resolve(self):
         repo = os.path.join(os.path.dirname(__file__), "..")
         with open(os.path.join(repo, "configs", "stages", "open_world.json")) as f:
             cfg = json.load(f)
         Rewards(dict(_cfg(), story_milestones=cfg["story_milestones"]))
+        with open(os.path.join(repo, "configs", "stages", "open_world_v5.json")) as f:
+            v5 = json.load(f)
+        Rewards(dict(_cfg(), story_milestones=v5["story_milestones"]))
+        from PoliwhiRL.environment.goals import GoalsManager
+
+        GoalsManager({"goals": v5["probe_goals"]})
         self.assertTrue(
             os.path.exists(os.path.join(repo, cfg["continuation_probe_state_path"])),
             "continuation probe save-state missing (tools/save_state_from_actions.py)",

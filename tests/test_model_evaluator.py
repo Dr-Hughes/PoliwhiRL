@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
 """Regression tests for the inference-mode action sampler.
 
-_sample_action feeds a full sequence_length window through the model each
-call (unlike the training rollout path, which feeds one frame at a time),
-so the forward pass returns (N, L, A) rather than (N, 1, A). The sampler
-must act on the LAST position in that window (the current frame), the same
-slice vec_ppo_agent.py's rollout-collection path takes before sampling —
-not the whole window, which crashed torch.multinomial outright (a tensor
-with L*A elements cannot be reduced to a single scalar action).
+_sample_action is now called with a single frame plus carried mems — the
+evaluator loop matches the training rollout discipline (it used to feed a
+full sequence_length window each call, and window-plus-mems re-presented
+the last L-1 frames the memory had already seen, the T4c divergence).
+get_action still slices action_probs at the LAST position, so the tests
+below probe that slice with a full window: the action must come from the
+last position (the current frame), never the whole window, which crashes
+torch.multinomial outright (L*A elements do not reduce to a scalar).
 
 _sample_action must also delegate to PPOModel.get_action rather than
 reimplementing the forward pass itself — a prior version called

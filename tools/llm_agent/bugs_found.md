@@ -6,6 +6,24 @@ game to exercise the framework; problems with the agent itself are not
 tracked here. Tick an item once the training framework has addressed it.
 Held for a separate session.
 
+## Fixed (2026-10-31, uncommitted)
+
+- [x] **Exit compass counts arrival-only warps as exits.** The ROM warp table
+  for Ruins of Alph Inner Chamber (3:27) lists 9 warps; only the stairs at
+  (10,13) work. The other 8 "lead" to the puzzle chambers but are the spots
+  you land on after falling through a chamber floor, sit on plain floor
+  (collision 0x00) and do nothing when stood on. `_exit_sense`
+  (`gym_env.py`) took every warp to an unentered map as a way out, so once
+  Ruins Outside was entered (always: it is the only way in) the compass
+  pointed only at those dead ends. open_world_v4 episodes then stalled there
+  until stagnation truncation (17 of the last 36 seeded episodes ended in the
+  room; one spent 949 of its last 3000 steps on one tile).
+  *Fix:* `RomCollisionField.usable_warps` keeps only warps on a warp tile
+  (0x70-0x7F); the exit compass uses it. Checked over 11 maps: every real
+  door/stairs/cave/carpet is 0x70-0x7F. Pinned by
+  `tests/test_collision_field.py::TestUsableWarps`. The LLM harness
+  (`tools/llm_agent/game.py`) still lists the raw warps as doors.
+
 ## Fixed (2026-10-28, uncommitted)
 
 - [x] **`new_map` never pays for a map whose first entry starts a scene.**

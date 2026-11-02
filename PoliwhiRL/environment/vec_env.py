@@ -248,6 +248,9 @@ def _worker(remote, config, env_idx):
                         # list — the time-to-rung series for goal-less
                         # (freeform) stages, where goal_fire_steps is empty.
                         "flag_fire_steps": list(rc.flag_fire_step_log),
+                        # [rung, step] for map / trainer story milestones
+                        # (Rewards.milestone_fire_step_log).
+                        "milestone_fire_steps": list(rc.milestone_fire_step_log),
                         # Diagnostic-only: genuine run-wide first-ever
                         # milestone fires this episode, for reconstructing a
                         # discovery-order graph after the run (see
@@ -275,6 +278,7 @@ def _worker(remote, config, env_idx):
                         terminal_info["visited_cells"] = []
                         terminal_info["visited_maps"] = []
                         terminal_info["discoveries"] = []
+                        terminal_info["milestone_fire_steps"] = []
                         terminal_info["frontier_captures"] = []
                         terminal_info["milestone_state"] = {
                             "flags_fired": [],

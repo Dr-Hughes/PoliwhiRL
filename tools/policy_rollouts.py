@@ -77,8 +77,12 @@ def _worker(args):
     model.actor_critic.eval()
 
     obs = env.get_observation()
-    seq_len = config.get("sequence_length", 16)
-    state_seq, ram_seq = [obs["image"]] * seq_len, [obs["ram"]] * seq_len
+    state, ram = obs["image"], obs["ram"]
+    # Single-frame forward with the memory carried across steps, matching the
+    # training rollout (vec_ppo_agent.py:884-892, 1005-1013). The trainable
+    # sequence_length only batches STORED steps for the BPTT update, so the
+    # rollout window is length 1: a sliding window *and* carried mems shows the
+    # model the last L-1 frames twice in the key set.
     mems = model.init_mems(batch_size=1)
     mem = env.pyboy.memory
 
@@ -106,10 +110,9 @@ def _worker(args):
         step = 0
         for step in range(1, max_steps + 1):
             with torch.no_grad():
-                action, _lp, mems = model.get_action(np.array(state_seq), np.array(ram_seq), mems)
+                action, _lp, mems = model.get_action(state[None], ram[None], mems)
             obs, reward, done, _ = env.step(action)
-            state_seq = state_seq[1:] + [obs["image"]]
-            ram_seq = ram_seq[1:] + [obs["ram"]]
+            state, ram = obs["image"], obs["ram"]
             hp, mhp, dmg = _lead(mem)
             w.writerow(
                 [
@@ -129,6 +132,11 @@ def _worker(args):
                 ]
             )
             if done:
+                # Episode end clears the carried memory, exactly as collection
+                # zeroes the done rows (vec_ppo_agent.py:1286-1289). Each worker
+                # records one honest episode, so it breaks here.
+                for layer in range(len(mems)):
+                    mems[layer][0].zero_()
                 break
     env.close()
     return idx, step, round(time.time() - t0, 1)

@@ -51,6 +51,7 @@ class _FakeRewards:
         self.truncation_cause = truncation_cause
         self.corrupt = False
         self.flag_fire_step_log = [[30, 12]]
+        self.milestone_fire_step_log = []
         self.goal_fire_steps = [4]
         self._cells_to_record = {(3, 42, 7, 9)}
         self._maps_to_record = {(3, 42)}

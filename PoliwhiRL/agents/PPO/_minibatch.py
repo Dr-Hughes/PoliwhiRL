@@ -85,8 +85,18 @@ def run_ppo_epochs(model, data, step, epochs, minibatch_size, target_kl):
     # ceiling and must retain their previous update behaviour.
     hard_kl = float(model.config.get("ppo_hard_kl", float("inf")))
 
+    # The replay check and the per-epoch exact KLs are full no-grad forwards;
+    # over every segment, every epoch, they cost about as much as the update
+    # itself. A fixed random subsample of segments measures the same things.
+    kl_segments = int(model.config.get("ppo_kl_segments", 64))
+    if 0 < kl_segments < batch_size:
+        kl_idx = torch.randperm(batch_size, device=device)[:kl_segments]
+        kl_data = _slice_minibatch(data, kl_idx)
+    else:
+        kl_data = data
+
     if hasattr(model, "replay_policy_diagnostics"):
-        replay_diag = model.replay_policy_diagnostics(data)
+        replay_diag = model.replay_policy_diagnostics(kl_data)
         policy_replay_values = (
             replay_diag.get("base_replay_kl", float("nan")),
             replay_diag.get("behaviour_replay_kl", float("nan")),
@@ -118,7 +128,7 @@ def run_ppo_epochs(model, data, step, epochs, minibatch_size, target_kl):
     pre_base = pre_behaviour = None
     if hasattr(model, "policy_distributions"):
         with torch.no_grad():
-            pre_base, pre_behaviour = model.policy_distributions(data)
+            pre_base, pre_behaviour = model.policy_distributions(kl_data)
 
     for _ in range(epochs):
         model_state = copy.deepcopy(model.actor_critic.state_dict())
@@ -158,10 +168,10 @@ def run_ppo_epochs(model, data, step, epochs, minibatch_size, target_kl):
                     epoch_diag_count[k] = epoch_diag_count.get(k, 0) + 1
                 epoch_diag_n += 1
         if pre_base is None:
-            base_kl, behaviour_kl = model.exact_policy_kls(data)
+            base_kl, behaviour_kl = model.exact_policy_kls(kl_data)
         else:
             with torch.no_grad():
-                post_base, post_behaviour = model.policy_distributions(data)
+                post_base, post_behaviour = model.policy_distributions(kl_data)
                 base_kl = float(model.exact_categorical_kl(pre_base, post_base).item())
                 behaviour_kl = float(
                     model.exact_categorical_kl(pre_behaviour, post_behaviour).item()

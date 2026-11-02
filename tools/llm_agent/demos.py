@@ -43,7 +43,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from PoliwhiRL.checkpoints import DERIVED_FLAG_TABLE, is_recordable_checkpoint  # noqa: E402
-from PoliwhiRL.environment.gym_env import RAM_OBS_DIM  # noqa: E402
+from PoliwhiRL.environment.gym_env import ACTIONS, NOOP_BUTTON, RAM_OBS_DIM  # noqa: E402
 from tools.llm_agent.game import Game  # noqa: E402
 from tools.llm_agent.replay import load_run, replay  # noqa: E402
 
@@ -146,7 +146,7 @@ def build(chain, out_dir, rc: bool = False, rc_interval: int = 64) -> list[Path]
         if k:
             # The resume went through env.reset(), whose baseline step is a
             # no-op press; repeat it (unrecorded) so the emulator matches.
-            g.env.step(0)
+            g.env.step_button(NOOP_BUTTON)
         offset = t[0]
         g, diverged = replay(run["dir"], until=until, game=g, on_step=on_step)
         if diverged:
@@ -191,6 +191,9 @@ def build(chain, out_dir, rc: bool = False, rc_interval: int = 64) -> list[Path]
             target_flag=int(target),
             source="llm_demo",
             obs_resize_filter=OBS_RESIZE_FILTER,
+            # The action set the indices in `actions` refer to; the SIL
+            # loader rejects a demo whose set differs from the env's.
+            action_names=np.asarray(ACTIONS),
         )
         written.append(path)
     return written

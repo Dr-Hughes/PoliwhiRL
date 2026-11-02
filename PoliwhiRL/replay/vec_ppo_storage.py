@@ -41,11 +41,12 @@ class VecPPOMemory:
         self.log_probs = np.zeros((T, N), dtype=np.float32)
         self.base_probs = np.zeros((T, N, self.action_size), dtype=np.float32)
         self.behaviour_probs = np.zeros((T, N, self.action_size), dtype=np.float32)
-        self.mems = None  # lazy: shape depends on model
-        self.outgoing_mems = None  # lazy: memory after each stored observation
-        self.next_states = np.zeros((T, N) + self.input_shape, dtype=np.uint8)
-        self.next_ram_states = np.zeros((T, N, self.ram_obs_dim), dtype=np.float32)
-        self.last_next_obs = None  # compatibility/debug view of final next state
+        # Memory is only ever replayed from a segment's start, and the tail
+        # bootstrap only needs what came out of the last full segment, so those
+        # are all that is kept (one snapshot per segment, not per step).
+        self.mems = None  # lazy: (S, N, layers, mem_len, d_model)
+        self.tail_mems = None  # memory after the last full segment's final step
+        self.last_next_obs = None  # next observation after that same step
         self.last_next_ram = None
         self.t = 0
 
@@ -91,22 +92,19 @@ class VecPPOMemory:
         self.base_probs[idx] = np.asarray(base_probs, dtype=np.float32)
         self.behaviour_probs[idx] = np.asarray(behaviour_probs, dtype=np.float32)
 
-        stacked = np.stack([m.detach().cpu().numpy() for m in mems], axis=1)
-        if self.mems is None:
-            self.mems = np.zeros((self.rollout_length,) + stacked.shape, dtype=np.float32)
-        self.mems[idx] = stacked
-
-        outgoing_stacked = np.stack([m.detach().cpu().numpy() for m in outgoing_mems], axis=1)
-        if self.outgoing_mems is None:
-            self.outgoing_mems = np.zeros(
-                (self.rollout_length,) + outgoing_stacked.shape, dtype=np.float32
-            )
-        self.outgoing_mems[idx] = outgoing_stacked
-
-        self.next_states[idx] = np.asarray(next_states, dtype=np.uint8)
-        self.next_ram_states[idx] = np.asarray(next_ram_states, dtype=np.float32)
-        self.last_next_obs = self.next_states[idx].copy()
-        self.last_next_ram = self.next_ram_states[idx].copy()
+        L = self.sequence_length
+        if idx % L == 0:
+            stacked = np.stack([m.detach().cpu().numpy() for m in mems], axis=1)
+            if self.mems is None:
+                self.mems = np.zeros(
+                    (max(self.rollout_length // L, 1),) + stacked.shape, dtype=np.float32
+                )
+            if idx // L < self.mems.shape[0]:
+                self.mems[idx // L] = stacked
+        if (idx + 1) % L == 0:
+            self.tail_mems = np.stack([m.detach().cpu().numpy() for m in outgoing_mems], axis=1)
+            self.last_next_obs = np.asarray(next_states, dtype=np.uint8).copy()
+            self.last_next_ram = np.asarray(next_ram_states, dtype=np.float32).copy()
         self.t += 1
 
     def get_data(self):
@@ -158,9 +156,8 @@ class VecPPOMemory:
         behaviour_probs_seg = to_seg(self.behaviour_probs)
 
         # Segment-initial memory = the memory that went INTO each segment's
-        # first step, mems[s*L]; shape (S, N, layers, mem_len, d_model).
-        seg_starts = np.arange(S) * L
-        mems_init = self.mems[seg_starts]
+        # first step; shape (S, N, layers, mem_len, d_model).
+        mems_init = self.mems[:S]
         num_layers = mems_init.shape[2]
         mems_per_layer = [
             torch.from_numpy(np.ascontiguousarray(mems_init[:, :, layer])).to(self.device)
@@ -168,7 +165,7 @@ class VecPPOMemory:
         ]
         # Tail memory is what came OUT of processing the final included
         # observation, exactly the memory sequential inference uses for s_T.
-        tail_mems = self.outgoing_mems[Tn - 1]  # (N, layers, mem_len, d_model)
+        tail_mems = self.tail_mems  # (N, layers, mem_len, d_model)
         tail_mems_per_layer = [
             torch.from_numpy(np.ascontiguousarray(tail_mems[:, layer])).to(self.device)
             for layer in range(num_layers)
@@ -189,8 +186,8 @@ class VecPPOMemory:
             "old_behaviour_probs": torch.from_numpy(behaviour_probs_seg).float().to(self.device),
             "mems": mems_per_layer,
             "tail_mems": tail_mems_per_layer,
-            "last_next_obs": torch.from_numpy(self.next_states[Tn - 1]).float().to(self.device),
-            "last_next_ram": torch.from_numpy(self.next_ram_states[Tn - 1]).float().to(self.device),
+            "last_next_obs": torch.from_numpy(self.last_next_obs).float().to(self.device),
+            "last_next_ram": torch.from_numpy(self.last_next_ram).float().to(self.device),
             "S": S,
             "N": N,
             "L": L,

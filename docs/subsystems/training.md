@@ -93,10 +93,12 @@ goal terminal). Drives the GAE bootstrap." (`vec_ppo_storage.py:35-37`), and
 budget dones and zero everywhere else (`:38-40`).
 
 `store_step(...)` writes one timestep across all envs and raises if the buffer is
-full (`vec_ppo_storage.py:58-114`, guard at `:76-77`). Per-layer memories are
-stacked on axis 1 into `(rollout_length, layers, mem_len, d_model)` for both
-incoming (`:94-99`) and outgoing (`:101-108`) mems; `last_next_obs` /
-`last_next_ram` snapshot the newest next state (`:112-113`).
+full. Memory is snapshotted only where it is replayed from: the incoming
+per-layer memory at each segment start, stacked into
+`(S, N, layers, mem_len, d_model)`, and the outgoing memory plus next
+observation after each segment's last step (the tail bootstrap uses the last
+full segment's). Storing it every step, as before, cost 2 × ~270 MB per
+rollout and a GPU→CPU copy per step for data that was never read.
 
 There is no action mask (removed 2026-10-28).
 
@@ -135,7 +137,7 @@ remainder tail (`vec_ppo_storage.py:116-151`). Shapes are documented at
 | `ram_states` | `(S, N, L, D)` | `:130` |
 | `actions` / `rewards` / `dones` / `truncated` / `terminal_bootstrap_values` / `old_log_probs` | `(S, N, L)` | `:131-132` |
 | `old_base_probs` / `old_behaviour_probs` | `(S, N, L, A)` | `:194`, `:195-197` |
-| `mems` | list of `(S, N, mem_len, d_model)` — segment-initial memory, taken at `mems[s*L]` | `:133`, `:164-174` |
+| `mems` | list of `(S, N, mem_len, d_model)` — segment-initial memory | `:133`, `:164-174` |
 | `tail_mems` | list of `(N, mem_len, d_model)` — memory that came OUT of the final included observation, for the `V(s_T)` bootstrap | `:134`, `:175-181` |
 | `last_next_obs` / `last_next_ram` | `(N, ...)` | `:200-205` |
 | `S`, `N`, `L` | ints | `:206-208` |

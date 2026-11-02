@@ -29,7 +29,6 @@
     "frontier_lifelong_decay": false,
     "frontier_lifelong_decay_floor": 0.0,
     "map_lifelong_decay": false,
-    "frontier_sense_radius": 6,
     "whiteout_penalty": -20,
     "step_penalty": -0.02,
     "reward_clip": 50,

@@ -28,7 +28,7 @@ import tools.preflight as preflight  # noqa: E402  (module import chdirs to REPO
 
 os.chdir(_CWD)
 
-from PoliwhiRL.environment.gym_env import RAM_OBS_DIM  # noqa: E402
+from PoliwhiRL.environment.gym_env import ACTIONS, RAM_OBS_DIM  # noqa: E402
 from tools.llm_agent import demos as demos_mod  # noqa: E402
 
 
@@ -47,8 +47,10 @@ class _FakeNpz:
         return len(self._arrays)
 
 
-def _demo(ram_dim=RAM_OBS_DIM, stamp=preflight.env_resize_filter()):
+def _demo(ram_dim=RAM_OBS_DIM, stamp=preflight.env_resize_filter(), actions=ACTIONS):
     arrays = {"ram_dim": np.int64(ram_dim), "actions": np.arange(4, dtype=np.int64)}
+    if actions is not None:
+        arrays["action_names"] = np.asarray(actions)
     if stamp is not None:
         arrays[preflight.DEMO_STAMP_KEY] = np.asarray(stamp)
     return _FakeNpz(arrays)
@@ -88,6 +90,13 @@ class TestDemoFilterGate(unittest.TestCase):
         d = _demo(ram_dim=RAM_OBS_DIM - 1, stamp="lanczos")
         self.assertEqual(len(preflight.demo_failures(d, "d.npz", RAM_OBS_DIM, "box")), 2)
 
+    def test_old_action_set_fails(self):
+        # Built before the no-op was dropped: index 0 meant "", not "a".
+        for actions in (None, ("",) + tuple(ACTIONS)):
+            fails = preflight.demo_failures(_demo(actions=actions), "d.npz", RAM_OBS_DIM, "box")
+            self.assertEqual(len(fails), 1)
+            self.assertIn("action set", fails[0])
+
     def test_expected_filter_is_the_writers_literal(self):
         # The gate must not drift from the writer: both name the filter
         # gym_env.get_screen_image() hardcodes.
@@ -97,7 +106,12 @@ class TestDemoFilterGate(unittest.TestCase):
     def test_real_npz_handle_is_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "d.npz"
-            np.savez(path, ram_dim=RAM_OBS_DIM, obs_resize_filter="box")
+            np.savez(
+                path,
+                ram_dim=RAM_OBS_DIM,
+                obs_resize_filter="box",
+                action_names=np.asarray(ACTIONS),
+            )
             with np.load(path) as d:
                 self.assertEqual(preflight.demo_failures(d, str(path), RAM_OBS_DIM, "box"), [])
 
@@ -234,8 +248,9 @@ class TestDemosWriteTheStamp(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "llm_demos"
             run_dir = Path(tmp) / "fake_run"
-            with mock.patch.object(demos_mod, "load_run", _fake_load_run), mock.patch.object(
-                demos_mod, "replay", _fake_replay(steps)
+            with (
+                mock.patch.object(demos_mod, "load_run", _fake_load_run),
+                mock.patch.object(demos_mod, "replay", _fake_replay(steps)),
             ):
                 written = demos_mod.build([(str(run_dir), None)], str(out))
             self.assertEqual(len(written), 1)  # only the successful attempt
@@ -251,6 +266,7 @@ class TestDemosWriteTheStamp(unittest.TestCase):
                 self.assertEqual(
                     sorted(d.files),
                     [
+                        "action_names",
                         "actions",
                         "images",
                         "obs_resize_filter",
@@ -289,8 +305,9 @@ class TestDemosWriteTheStamp(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "llm_demos"
-            with mock.patch.object(demos_mod, "load_run", _fake_load_run), mock.patch.object(
-                demos_mod, "replay", _fake_replay(steps)
+            with (
+                mock.patch.object(demos_mod, "load_run", _fake_load_run),
+                mock.patch.object(demos_mod, "replay", _fake_replay(steps)),
             ):
                 path = demos_mod.build([(str(Path(tmp) / "fake_run"), None)], str(out))[0]
             with np.load(path) as d:

@@ -21,6 +21,8 @@ from .rewards import Rewards, is_ram_state_valid
 from .visit_archive import VisitArchive, map_rung_id
 from .domain_reward_balancer import DomainRewardBalancer
 from .rom_collision import RomCollisionField
+from . import obs_layout
+from .event_memory import EventLog, observed_flags
 from .settle import FAST_OPTIONS, ROM_SHA1, W_OPTIONS, SettleStepper, rom_sha1
 from PoliwhiRL.checkpoints import (
     DERIVED_FLAG_TABLE,
@@ -30,12 +32,8 @@ from PoliwhiRL.checkpoints import (
 from pyboy import PyBoy
 
 
-# Stable ordering for the RAM observation vector. Treat this as a contract:
-# changing the order or removing an entry will invalidate trained models.
-# New features should be appended to the end. The model's RAM encoder reads
-# its input dim from RAM_OBS_DIM at startup, so additions here are
-# automatically picked up by the model.
-# Raw 256-byte story flags replaced by curated _DERIVED_FLAG_TABLE (~70 bits).
+# The observation vector's layout lives in obs_layout.py (shared with the
+# model); _build_ram_vector below is the one place that fills it.
 STORY_FLAGS_NUM_BYTES = 256  # Still read from RAM for bit extraction
 
 # Derived flag table: extracted from story-flag bytes (0xDA72–0xDB71).
@@ -68,258 +66,29 @@ STORY_FLAGS_NUM_BYTES = 256  # Still read from RAM for bit extraction
 # the feature -> EVENT_ name mapping used to validate these numbers.
 _DERIVED_FLAG_TABLE = DERIVED_FLAG_TABLE
 
-_BASE_RAM_FEATURE_KEYS = (
-    "x",
-    "y",
-    # Facing direction one-hot: up=1, down=2, left=3, right=4.
-    # Critical for navigation — identical (x,y) with different facing is
-    # a distinct game state. Unseen values get all-zeros (safe fallback).
-    "facing_up",
-    "facing_down",
-    "facing_left",
-    "facing_right",
-    "map_num",
-    "map_bank",
-    "room",
-    "warp_number",
-    "party_size",
-    "party_level",
-    "party_hp",
-    "party_exp",
-    "money",
-    "pokedex_seen",
-    "pokedex_owned",
-    "collision_down",
-    "collision_up",
-    "collision_left",
-    "collision_right",
-    # Per-episode exploration summary.
-    "explored_tile_count",
-    # Per-episode count of unique (map_bank, map_num) visited. Surfaces
-    # the map-novelty potential to the policy directly.
-    "maps_visited_this_episode",
-    # Progress counters. Same numeric value means the same thing across
-    # stages — the policy can carry "I've already triggered N flag fires
-    # this episode" forward across the replay boundary.
-    "n_pokedex_goals_completed",
-    "n_level_goals_completed",
-    "n_flag_goals_completed",
-    # Priority 1 raw features. battle_type replaced by one-hot so the model
-    # can distinguish states (0→0, 1→0.0039, 2→0.0078 under /255 was
-    # indistinguishable noise). Three slots: none, wild, trainer.
-    "battle_none",
-    "battle_wild",
-    "battle_trainer",
-    # Badges: popcount of the 8-bit bitmask (one bit per Johto gym badge),
-    # normalised by /8 so the feature stays in [0, 1]. The raw bitmask was
-    # previously /255 which gave ~0 for any badge count < 4.
-    "johto_badges_count",
-    # Player state one-hot: replaces /255 scaling which was indistinguishable
-    # noise (0→0, 1→0.0039, 2→0.0078). Known values:
-    #   0 = walking / idle, 1 = in battle, 2 = cycling, 4 = surfing/diving
-    "player_state_walking",
-    "player_state_battle",
-    "player_state_cycling",
-    "player_state_surfing",
-    "key_items_count",
-    "game_hour",
-    "bgm_id",
-    # Battle context: the policy needs to see when an enemy is close to
-    # KO so it can choose Catch vs another attack. log1p-scaled because
-    # HP ranges 0 to a few hundred in the early game.
-    "enemy_hp",
-    # Ratio of current enemy HP to max (clamped [0,1]). Gives the model
-    # direct "is this enemy near KO?" signal without having to learn it
-    # from two separate features. Outside battle both are stale — guarded
-    # by the battle_type one-hot.
-    "enemy_hp_ratio",
-    # Player's in-battle Pokemon move PP (C634-C637). Normalised by /64 so
-    # the feature stays in [0, 1]. Outside battle the values are stale — the
-    # battle_none/wild/trainer one-hot tells the model not to trust them.
-    "player_pp1",
-    "player_pp2",
-    "player_pp3",
-    "player_pp4",
-    # Verified script / UI state bytes (see RAM_MAPPING.md). All three are
-    # encoded as small one-hots so the policy doesn't have to learn the
-    # discrete-value semantics from a /255 scaled float. Buckets cover
-    # every value seen in the 278-step gold-run playthrough plus an
-    # ``other`` catch-all for unseen values.
-    #
-    # 0xD438 — scripted-overlay flag (binary; 1 = script active / locked).
-    "script_active",
-    # 0xCF07 — UI rendering / text-box state.
-    "ui_state_walking_indoor",  # =5
-    "ui_state_walking_outdoor",  # =0
-    "ui_state_text_box",  # =7
-    "ui_state_transition",  # =1
-    "ui_state_other",
-    # 0xD43D — map handler / script bank context.
-    "map_handler_indoor",  # =128
-    "map_handler_outdoor",  # =165
-    "map_handler_script_active",  # =30
-    "map_handler_transition",  # =0
-    "map_handler_other",
-    # Map-goal progress (appended last per the append-only contract; it
-    # belongs logically with the other n_*_goals counters above). Map goals
-    # are the backbone of the navigation curriculum, and with replay
-    # seeding an episode can start with several already complete — the
-    # policy must be able to see "which rung of the ladder am I on" the
-    # same way it sees pokedex/flag progress, and the agent's
-    # goals_at_start snapshot must count them or goals_made is inflated
-    # for seeded episodes.
-    "n_map_goals_completed",
-    # Ordered recent-map history: the last 6 unique maps entered during
-    # the training portion of this episode (bank, num pairs, oldest first).
-    # Slots are zero-padded when fewer maps have been visited, so the
-    # vector position is stable. Gives the transformer explicit episode-
-    # level map memory without requiring a context window that spans the
-    # full episode length. ram_recent_maps_n in config controls the count;
-    # the feature count here (12 = 6 * 2) must equal 2 * ram_recent_maps_n.
-    "recent_map_bank_0",
-    "recent_map_num_0",
-    "recent_map_bank_1",
-    "recent_map_num_1",
-    "recent_map_bank_2",
-    "recent_map_num_2",
-    "recent_map_bank_3",
-    "recent_map_num_3",
-    "recent_map_bank_4",
-    "recent_map_num_4",
-    "recent_map_bank_5",
-    "recent_map_num_5",
-)
-# Egocentric per-episode visited mask (see Rewards.local_visited_mask): a
-# (2R+1)x(2R+1) grid of cells centred on the player, 1 = visited THIS
-# episode. R = VISITED_MASK_RADIUS. This is the policy's per-episode
-# "where have I been near me" memory — it resets every episode and is fully
-# egocentric, so the "move toward the fresh (0) cells" skill it teaches
-# transfers to any map. Replaces the deleted run-wide global-visit-count and
-# directional frontier-potential features (which exposed training-wide global
-# knowledge and an obstacle-lure artefact). Must match
-# Rewards._visited_mask_radius; both read VISITED_MASK_RADIUS below.
-VISITED_MASK_RADIUS = 2
-_VISITED_MASK_KEYS = tuple(f"visited_local_{i}" for i in range((2 * VISITED_MASK_RADIUS + 1) ** 2))
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _VISITED_MASK_KEYS
-# Egocentric per-episode frontier-direction sense (see
-# Rewards.frontier_direction): a wider window than the fixed mask collapsed
-# into a single unit vector toward unexplored-this-episode ground plus a
-# local-saturation scalar. Longer-range escape signal for covered pockets;
-# fully per-episode + egocentric, so it teaches "head toward the unexplored"
-# rather than a route.
-_FRONTIER_DIR_KEYS = (
-    "frontier_dir_x",
-    "frontier_dir_y",
-    "frontier_local_saturation",
-)
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _FRONTIER_DIR_KEYS
-# Egocentric ground-truth walkability field (see rom_collision.RomCollisionField
-# / the rom-collision-decode memory): a (2R+1)x(2R+1) grid of the raw ROM
-# collision value for each nearby cell, scaled /255 to [0, 1]. R =
-# COLLISION_FIELD_RADIUS. This generalises the immediate collision_down/up/
-# left/right bytes the policy already reads (the R=1 cross) to a wider window,
-# from the same source. Fully egocentric and tileset-invariant (a wall reads
-# the same everywhere) and carries NO history — it is a per-step affordance
-# signal ("what can I walk onto around me"), not a memory of where I have been.
-COLLISION_FIELD_RADIUS = 2
-_COLLISION_FIELD_KEYS = tuple(
-    f"collision_local_{i}" for i in range((2 * COLLISION_FIELD_RADIUS + 1) ** 2)
-)
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _COLLISION_FIELD_KEYS
-# Stagnation clock (see Rewards.stagnation_fraction): the fraction of the
-# stagnation-truncation budget consumed — consecutive free-walking steps
-# without a new-this-episode cell, divided by the watchdog limit, clamped to
-# [0, 1]. It reaches 1.0 the step the stagnation watchdog truncates. This is
-# the ONLY feature that de-aliases "just arrived at this tile" (clock ~0, the
-# move that was productive) from "stuck on this tile for hundreds of steps"
-# (clock ~1); without it the policy sees an identical observation in both and
-# can only repeat the arrival action. Time-only + egocentric (no map-specific
-# info), so it generalises and lets the policy distinguish productive arrival
-# from a prolonged stall before the watchdog terminates the episode.
-_STAGNATION_CLOCK_KEYS = ("stagnation_clock",)
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _STAGNATION_CLOCK_KEYS
-# Bag Poke Ball count (see RAM.get_variables), normalised /99 (Gen 2's item
-# stack cap). Without this the policy has no way to perceive a scarce,
-# non-renewing-within-episode resource at all -- it could not learn to save
-# a ball for a genuinely new species over a cheap duplicate-catch reward
-# even if the incentive to do so existed, since it can't see when it's
-# about to run out.
-_POKEBALL_COUNT_KEYS = ("pokeball_count",)
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _POKEBALL_COUNT_KEYS
-# Party battle-readiness (see RAM.get_party_resources), each in [0, 1]. The
-# only PP the vector carried before was the in-battle buffer (stale outside
-# battle) and party HP had no max to compare against, so the policy could not
-# perceive depletion while walking — and so could never learn that a
-# Pokémon Center is worth a detour.
-_PARTY_RESOURCE_KEYS = (
-    "party_hp_frac",
-    "party_pp_frac",
-    "lead_hp_frac",
-    "lead_attack_pp_frac",
-    "able_party_frac",
-)
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _PARTY_RESOURCE_KEYS
-# Path distance to the nearest run-frontier cell (see
-# PyBoyEnvironment._run_frontier), min(d, RUN_FRONTIER_HORIZON) / horizon;
-# 1.0 when none is reachable or the field is off. Pairs with the path-sense
-# direction so the policy knows how far the fresh ground is, not just where.
-RUN_FRONTIER_HORIZON = 256
-_RUN_FRONTIER_KEYS = ("run_frontier_distance",)
+RAM_FEATURE_KEYS = obs_layout.FEATURE_KEYS
+RAM_OBS_DIM = obs_layout.OBS_DIM
+RAM_FEATURE_INDEX = obs_layout.FEATURE_INDEX
+STAGNATION_CLOCK_RAM_IDX = RAM_FEATURE_INDEX["stagnation_clock"]
 # Frames the last env step took (settle stepping, see settle.py), as
 # log1p(frames) / log1p(STEP_FRAMES_SCALE), clipped to 1. Lets the policy tell
 # a one-tile walk (~20 frames) from a text box or a battle turn (100s).
 STEP_FRAMES_SCALE = 1200
-_STEP_FRAMES_KEYS = ("last_step_frames",)
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _RUN_FRONTIER_KEYS
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _STEP_FRAMES_KEYS
 # Way-out sense (2026-10-28): path direction (descent of the ROM-collision
 # distance field, egocentric map axes) and distance, min(d, EXIT_HORIZON) /
 # horizon, to the nearest door or crossable map edge leading to a map not yet
 # entered this episode; zeros / 1.0 when none is reachable or during a
-# script. Rewards nothing and names no route: it says where the ways out
-# are, which the 9x9 local view cannot (the LLM harness needed exactly this
-# to leave Route 29's ledge strip; it is the policy's Route 30 gap failure).
+# script. Rewards nothing and names no route: it says where the ways out are.
 EXIT_HORIZON = 256
-_EXIT_KEYS = ("exit_dir_x", "exit_dir_y", "exit_distance")
-# Menu state from the tilemap (RAM.get_menu_state): arrow visible / row /
-# column, YES-NO box open, naming keyboard open.
-_MENU_KEYS = (
-    "menu_cursor_visible",
-    "menu_cursor_row",
-    "menu_cursor_col",
-    "yes_no_open",
-    "naming_open",
-)
-# Battle identity (RAM.get_battle_identity): enemy and own active mon types,
-# enemy level, own live HP; zeros outside battle.
-_BATTLE_ID_KEYS = (
-    tuple(f"enemy_type_{t}" for t in RAM.BATTLE_TYPE_IDS)
-    + tuple(f"own_type_{t}" for t in RAM.BATTLE_TYPE_IDS)
-    + ("enemy_level", "battle_mon_hp_frac")
-)
-_BASE_RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _EXIT_KEYS + _MENU_KEYS + _BATTLE_ID_KEYS
-# Derived flags are appended after raw base features. Raw 256-byte story-flag
-# bytes have been removed in favour of the curated _DERIVED_FLAG_TABLE.
-_DERIVED_FLAG_KEYS = tuple(name for _, name in _DERIVED_FLAG_TABLE)
-RAM_FEATURE_KEYS = _BASE_RAM_FEATURE_KEYS + _DERIVED_FLAG_KEYS
-RAM_OBS_DIM = len(RAM_FEATURE_KEYS)
-_BASE_RAM_LEN = len(_BASE_RAM_FEATURE_KEYS)
-
-# Named-index helpers so downstream code (vec agent, eval tools) can read
-# specific scalars out of the RAM vector without hard-coding integer
-# positions that would drift as features are appended.
-RAM_FEATURE_INDEX = {name: i for i, name in enumerate(RAM_FEATURE_KEYS)}
-N_POK_GOALS_RAM_IDX = RAM_FEATURE_INDEX["n_pokedex_goals_completed"]
-N_LVL_GOALS_RAM_IDX = RAM_FEATURE_INDEX["n_level_goals_completed"]
-N_FLAG_GOALS_RAM_IDX = RAM_FEATURE_INDEX["n_flag_goals_completed"]
-N_MAP_GOALS_RAM_IDX = RAM_FEATURE_INDEX["n_map_goals_completed"]
-STAGNATION_CLOCK_RAM_IDX = RAM_FEATURE_INDEX["stagnation_clock"]
 
 
-# The policy's action set. "" is a no-op (wait until the game next wants
-# input). SELECT was dropped 2026-10-28: it does nothing in Crystal outside
-# item registration, so it was a second no-op (2 of 9 actions).
-ACTIONS = ("", "a", "b", "left", "right", "up", "down", "start")
+# The policy's action set. SELECT was dropped 2026-10-28: it does nothing in
+# Crystal outside item registration. The no-op ("", wait until the game next
+# wants input) was dropped 2026-10-31: under settle stepping every press
+# already waits for the game, so it only let the policy idle. The env still
+# presses NOOP_BUTTON itself for reset()'s baseline step.
+ACTIONS = ("a", "b", "left", "right", "up", "down", "start")
+NOOP_BUTTON = ""
 
 BATTLE_STATE_LABELS = {0: "none", 1: "wild", 2: "trainer"}
 PLAYER_STATE_LABELS = {0: "walk", 1: "bike", 2: "skate", 4: "surf"}
@@ -375,230 +144,99 @@ def _extract_derived_flags(story_flags):
     return result
 
 
-def _one_hot_bucket(value, buckets):
-    """Return a one-hot list of len(buckets)+1. Last slot is "other"."""
-    out = [0.0] * (len(buckets) + 1)
-    for i, b in enumerate(buckets):
-        if value == b:
-            out[i] = 1.0
-            return out
-    out[-1] = 1.0
-    return out
+def _time_of_day(hour):
+    """Crystal's morning (4-9), day (10-17) and night (18-3) as a one-hot."""
+    hour = int(hour) % 24
+    return [float(4 <= hour < 10), float(10 <= hour < 18), float(hour >= 18 or hour < 4)]
 
 
 def _build_ram_vector(
     env_vars,
-    explored_tile_count,
-    maps_visited_this_episode,
-    n_pokedex_goals_completed,
-    n_level_goals_completed,
-    n_flag_goals_completed,
-    n_map_goals_completed,
-    script_state_bytes,
-    recent_maps=None,
-    visited_mask=None,
-    frontier_dir=None,
-    collision_field=None,
     stagnation_clock=0.0,
+    outcome=0,
+    current_map_id=None,
+    events=None,
+    grid_classes=None,
+    grid_visited=None,
 ):
-    """Pack RAM + exploration + progress scalars into a fixed-order
-    ~[0, 1]-scaled float32 vector. Single source of truth — env, tests,
-    any eval tool should construct the vector via this function.
+    """Fill the observation vector laid out in obs_layout.py. The single
+    source of truth -- env, tests and tools build the vector through this.
 
-    Parameters
-    ----------
-    env_vars : dict
-        Output of RAM.RAMManagement.get_variables().
-    explored_tile_count : int
-        len(Rewards.explored_tiles) at this step.
-    maps_visited_this_episode : int
-        Number of unique (map_bank, map_num) visited this episode.
-    n_pokedex_goals_completed : int
-        Rewards.pokedex_goals_completed.
-    n_level_goals_completed : int
-        Rewards.level_goals_completed.
-    n_flag_goals_completed : int
-        Rewards.flag_goals_completed.
-    n_map_goals_completed : int
-        Rewards.n_map_goals_completed() (map-reach + maps-visited goals).
-    script_state_bytes : tuple
-        (d438, cf07, d43d) raw byte values from the empirically-verified
-        script / UI state addresses (see RAM_MAPPING.md). Encoded into
-        one-hot features so the policy doesn't have to discover discrete
-        semantics from a scaled float.
-    recent_maps : list of (int, int) or None
-        Last N (map_bank, map_num) pairs entered during the training portion
-        of the episode, oldest first. Padded with (0, 0) at the front.
-        Defaults to all-zeros when None.
-    visited_mask : list of float or None
-        Egocentric (2R+1)^2 per-episode visited mask — see
-        Rewards.local_visited_mask. Defaults to all-zeros.
-    frontier_dir : list of float or None
-        [dir_x, dir_y, local_saturation] — egocentric per-episode
-        frontier-direction sense (see Rewards.frontier_direction). Defaults
-        to all-zeros (no directional gradient).
-    collision_field : list of float or None
-        Egocentric (2R+1)^2 grid of raw ROM collision values scaled to [0, 1]
-        (see rom_collision.RomCollisionField). Defaults to all-zeros.
-    stagnation_clock : float
-        Fraction of the stagnation-truncation budget consumed, in [0, 1] (see
-        Rewards.stagnation_fraction). Defaults to 0.0 (fresh, no stall).
-    """
-    party_size, party_level, party_hp, party_exp = env_vars["party_info"]
-    d438, cf07, d43d = script_state_bytes
-    _facing = int(env_vars.get("player_direction", 0))
-    # Pre-compute enemy HP ratio (can't use inline assignment in list literal).
-    _enemy_hp = max(0, int(env_vars.get("enemy_hp", 0)))
-    _enemy_max = max(1, int(env_vars.get("enemy_max_hp", 1)))
-    _enemy_hp_ratio = min(_enemy_hp / _enemy_max, 1.0)
-    base_scalars = [
-        min(env_vars["X"], 32) / 32.0,
-        min(env_vars["Y"], 32) / 32.0,
-        # Facing direction one-hot (1=up, 2=down, 3=left, 4=right).
-        # Unseen values get all-zeros.
-        1.0 if _facing == 1 else 0.0,  # up
-        1.0 if _facing == 2 else 0.0,  # down
-        1.0 if _facing == 3 else 0.0,  # left
-        1.0 if _facing == 4 else 0.0,  # right
-        env_vars["map_num"] / 255.0,
-        env_vars["map_bank"] / 255.0,
-        env_vars["room"] / 255.0,
-        env_vars["warp_number"] / 255.0,
-        party_size / 6.0,
-        party_level / 100.0,
-        party_hp / 1000.0,
-        math.log1p(max(0, party_exp)) / 20.0,
-        env_vars["money"] / 1_000_000.0,
-        env_vars["pokedex_seen"] / 251.0,
-        env_vars["pokedex_owned"] / 251.0,
-        env_vars["collision_down"] / 255.0,
-        env_vars["collision_up"] / 255.0,
-        env_vars["collision_left"] / 255.0,
-        env_vars["collision_right"] / 255.0,
-        math.log1p(max(0, explored_tile_count)) / 6.0,
-        # log1p-scaled so it stays in a comparable range to other features.
-        # Without scaling this grows unbounded (50+ maps) while the rest of
-        # the vector is [0, 1]. log1p(50) / 4 ≈ 0.83, good range.
-        math.log1p(max(0, maps_visited_this_episode)) / 4.0,
-        # Goal counters: log1p-scaled so they stay bounded in [0, ~0.7]
-        # even when counters grow large (e.g. 251 pokedex fires).
-        # log1p(251) / 6 ≈ 0.93, good range.
-        math.log1p(max(0, n_pokedex_goals_completed)) / 6.0,
-        math.log1p(max(0, n_level_goals_completed)) / 6.0,
-        math.log1p(max(0, n_flag_goals_completed)) / 6.0,
-        # battle_type one-hot: replaces /255 scaling which produced
-        # indistinguishable near-zero values (0→0, 1→0.0039, 2→0.0078).
-        # The model needs to distinguish "not in battle" from "in wild
-        # battle" vs "in trainer battle".
-        1.0 if int(env_vars["battle_type"]) == 0 else 0.0,
-        1.0 if int(env_vars["battle_type"]) == 1 else 0.0,
-        1.0 if int(env_vars["battle_type"]) == 2 else 0.0,
-        # Badges: popcount of the 8-bit bitmask (one bit per Johto gym badge),
-        # normalised by /8 so the feature stays in [0, 1].
-        bin(int(env_vars["johto_badges"])).count("1") / 8.0,
-        # Player state one-hot: known values 0=walking, 1=battle, 2=cycling,
-        # 4=surfing/diving. Unseen values get all-zeros.
-        1.0 if int(env_vars["player_state"]) == 0 else 0.0,
-        1.0 if int(env_vars["player_state"]) == 1 else 0.0,
-        1.0 if int(env_vars["player_state"]) == 2 else 0.0,
-        1.0 if int(env_vars["player_state"]) == 4 else 0.0,
-        env_vars["key_items_count"] / 25.0,
-        env_vars["game_hour"] / 255.0,
-        env_vars["bgm_id"] / 255.0,
-        math.log1p(max(0, int(env_vars.get("enemy_hp", 0)))) / 6.0,
-        # Enemy HP ratio: current/max clamped [0,1]. Direct "is this enemy
-        # near KO?" signal. Guarded by battle_type one-hot outside battle.
-        _enemy_hp_ratio,
-        # Player's in-battle Pokemon move PP (C634-C637). /64 normalisation
-        # assumes max PP per move ≈ 64. Outside battle these are stale but
-        # the battle one-hot tells the model to ignore them.
-        min(int(env_vars.get("player_move_pp", (0, 0, 0, 0))[0]), 64) / 64.0,
-        min(int(env_vars.get("player_move_pp", (0, 0, 0, 0))[1]), 64) / 64.0,
-        min(int(env_vars.get("player_move_pp", (0, 0, 0, 0))[2]), 64) / 64.0,
-        min(int(env_vars.get("player_move_pp", (0, 0, 0, 0))[3]), 64) / 64.0,
-        # 0xD438 == 255 ⇒ script active (binary feature).
-        1.0 if int(d438) == 255 else 0.0,
-    ]
-    # 0xCF07 one-hot over observed values.
-    base_scalars.extend(_one_hot_bucket(int(cf07), [5, 0, 7, 1]))
-    # 0xD43D one-hot.
-    base_scalars.extend(_one_hot_bucket(int(d43d), [128, 165, 30, 0]))
-    # Map-goal progress counter — appended last (append-only contract);
-    # same log1p/6 scaling as the other goal counters.
-    base_scalars.append(math.log1p(max(0, n_map_goals_completed)) / 6.0)
-    # Recent-map history: 6 * (bank/255, num/255) pairs, oldest first.
-    # Gives the policy explicit within-episode trajectory context that
-    # TransformerXL memory can't reliably retain over 500+ step episodes.
-    _rm = recent_maps if recent_maps is not None else [(0, 0)] * 6
-    for _bank, _num in _rm:
-        base_scalars.append(float(_bank) / 255.0)
-        base_scalars.append(float(_num) / 255.0)
-
-    # Egocentric per-episode visited mask — already in {0, 1}, no scaling.
-    # Defaults to all-zeros (a fresh, all-unvisited neighbourhood).
-    _mask = (
-        visited_mask if visited_mask is not None else ([0.0] * ((2 * VISITED_MASK_RADIUS + 1) ** 2))
-    )
-    base_scalars.extend(float(v) for v in _mask)
-
-    # Egocentric per-episode frontier direction: unit vector components in
-    # [-1, 1] plus a saturation scalar in [0, 1]. Already bounded, no scaling.
-    _fdir = frontier_dir if frontier_dir is not None else [0.0, 0.0, 0.0]
-    base_scalars.extend(float(v) for v in _fdir)
-
-    # Egocentric ground-truth walkability field — raw ROM collision values
-    # already scaled to [0, 1]. Defaults to all-zeros (nothing to report, e.g.
-    # during a scripted overlay when the player position is stale).
-    _cfield = (
-        collision_field
-        if collision_field is not None
-        else ([0.0] * ((2 * COLLISION_FIELD_RADIUS + 1) ** 2))
-    )
-    base_scalars.extend(float(v) for v in _cfield)
-
-    # Stagnation clock: fraction of the stall budget consumed, already in
-    # [0, 1]. Appended last (append-only base-vector contract).
-    base_scalars.append(float(stagnation_clock) if stagnation_clock is not None else 0.0)
-
-    # Bag Poke Ball count, normalised by Gen 2's 99-item stack cap. See
-    # _POKEBALL_COUNT_KEYS above for why this is observable at all.
-    base_scalars.append(min(int(env_vars.get("pokeball_count", 0)), 99) / 99.0)
-
-    base_scalars.extend(float(v) for v in env_vars.get("party_resources", (0.0,) * 5))
-
-    _rfd = env_vars.get("run_frontier_distance")
-    base_scalars.append(
-        1.0 if _rfd is None else min(float(_rfd), RUN_FRONTIER_HORIZON) / RUN_FRONTIER_HORIZON
-    )
-    base_scalars.append(
-        min(
-            math.log1p(float(env_vars.get("last_step_frames", 0))) / math.log1p(STEP_FRAMES_SCALE),
-            1.0,
-        )
-    )
+    ``current_map_id`` defaults to the map in ``env_vars``; the env passes 0
+    to hide it (map-id dropout). ``events`` is EventLog.encode(); the grid
+    arguments are RomCollisionField.screen_classes() and
+    Rewards.screen_visited(). Missing pieces default to zeros ("empty" /
+    "unknown")."""
+    party_size, party_level, _party_hp, _party_exp = env_vars["party_info"]
+    facing = int(env_vars.get("player_direction", 0))
+    battle = int(env_vars["battle_type"])
+    player_state = int(env_vars["player_state"])
+    if battle:
+        enemy_max = max(1, int(env_vars.get("enemy_max_hp", 1)))
+        enemy_ratio = min(max(0, int(env_vars.get("enemy_hp", 0))) / enemy_max, 1.0)
+        pp = [min(int(v), 64) / 64.0 for v in env_vars.get("player_move_pp", (0, 0, 0, 0))]
+    else:
+        enemy_ratio, pp = 0.0, [0.0] * 4
     exit_sense = env_vars.get("exit_sense")
-    base_scalars.extend(exit_sense if exit_sense is not None else (0.0, 0.0, 1.0))
-    base_scalars.extend(float(v) for v in env_vars.get("menu_state", (0.0,) * len(_MENU_KEYS)))
-    base_scalars.extend(
-        float(v) for v in env_vars.get("battle_identity", (0.0,) * len(_BATTLE_ID_KEYS))
+    scalars = (
+        [float(facing == d) for d in (1, 2, 3, 4)]
+        + [
+            party_size / 6.0,
+            party_level / 100.0,
+            math.log1p(max(0, int(env_vars["money"]))) / math.log1p(999999),
+            env_vars["pokedex_seen"] / 251.0,
+            env_vars["pokedex_owned"] / 251.0,
+        ]
+        + [float(battle == b) for b in (0, 1, 2)]
+        + [
+            bin(int(env_vars["johto_badges"])).count("1") / 8.0,
+            min(int(env_vars["key_items_count"]), 25) / 25.0,
+            min(int(env_vars.get("pokeball_count", 0)), 99) / 99.0,
+        ]
+        + [float(player_state == 0), float(player_state == 1), float(player_state in (4, 8))]
+        + _time_of_day(env_vars["game_hour"])
+        + [enemy_ratio]
+        + pp
+        + [float(v) for v in env_vars.get("battle_identity", (0.0,) * _N_BATTLE_ID)]
+        + [float(int(env_vars["script_byte"]) == 255), float(int(env_vars["ui_byte"]) == 7)]
+        + [float(v) for v in env_vars.get("menu_state", (0.0,) * 5)]
+        + [float(v) for v in env_vars.get("party_resources", (0.0,) * 5)]
+        + [
+            float(stagnation_clock or 0.0),
+            min(
+                math.log1p(float(env_vars.get("last_step_frames", 0)))
+                / math.log1p(STEP_FRAMES_SCALE),
+                1.0,
+            ),
+        ]
+        + list(exit_sense if exit_sense is not None else (0.0, 0.0, 1.0))
+        + [float(int(outcome) == i) for i in range(obs_layout.N_OUTCOMES)]
     )
-
-    base = np.array(base_scalars, dtype=np.float32)
-    if base.size != len(_BASE_RAM_FEATURE_KEYS):
+    if len(scalars) != obs_layout.N_SCALARS:
         raise AssertionError(
-            f"RAM-vector base size mismatch: built {base.size}, expected "
-            f"{len(_BASE_RAM_FEATURE_KEYS)} (RAM_FEATURE_KEYS contract)."
+            f"observation scalars: built {len(scalars)}, layout has {obs_layout.N_SCALARS}"
         )
     story_flags_raw = np.asarray(env_vars["story_flags"], dtype=np.uint8)
     if story_flags_raw.size != STORY_FLAGS_NUM_BYTES:
         raise ValueError(
             f"Expected {STORY_FLAGS_NUM_BYTES} story flag bytes, got {story_flags_raw.size}"
         )
-    derived = np.array(
-        list(_extract_derived_flags(story_flags_raw).values()),
-        dtype=np.float32,
-    )
-    return np.concatenate([base, derived])
+    if current_map_id is None:
+        current_map_id = obs_layout.map_id(env_vars["map_bank"], env_vars["map_num"])
+    out = np.zeros(obs_layout.OBS_DIM, dtype=np.float32)
+    out[obs_layout.SCALARS] = scalars
+    out[obs_layout.CATEGORICAL] = (float(current_map_id), float(int(env_vars["bgm_id"]) & 255))
+    out[obs_layout.FLAGS] = observed_flags(story_flags_raw)
+    if events is not None:
+        out[obs_layout.EVENTS] = events
+    if grid_classes is not None:
+        out[obs_layout.GRID_CLASS] = grid_classes
+    if grid_visited is not None:
+        out[obs_layout.GRID_VISITED] = grid_visited
+    return out
+
+
+_N_BATTLE_ID = 2 * len(RAM.BATTLE_TYPE_IDS) + 2
 
 
 # The observation resize filter, and the single source of truth for its name.
@@ -714,10 +352,16 @@ class PyBoyEnvironment(gym.Env):
         self.ram = RAM.RAMManagement(self.pyboy, self.paths[0])
         # Egocentric ground-truth walkability field, decoded from this ROM copy.
         self._collision_field = RomCollisionField(self.paths[0])
+        self._event_log = EventLog()
+        # Map-id dropout: the fraction of steps whose observation hides the
+        # current map id (event-memory slots keep theirs). Forces the policy to
+        # recognise where it is from the screen instead of keying a memorised
+        # route on the id.
+        self._map_id_dropout = float(config.get("map_id_dropout", 0.0))
+        self._obs_rng = np.random.default_rng()
         # Path-sense fallback for the frontier direction: when the local
         # window reads no gradient (a fully walked region), point down the
         # run-frontier distance field instead (see _run_frontier).
-        self._frontier_path_fallback = bool(config.get("frontier_path_fallback", False))
         # Run-frontier distance field (2026-10-28). A "frontier" cell is one
         # NOT visited this episode that honest episodes rarely reach
         # (VisitArchive.honest_reach_rate < run_frontier_rare_rate) — early in
@@ -732,6 +376,11 @@ class PyBoyEnvironment(gym.Env):
         self._run_frontier_enabled = bool(config.get("run_frontier_enabled", False))
         self._run_frontier_rare_rate = float(config.get("run_frontier_rare_rate", 0.15))
         self._run_frontier_max_nodes = int(config.get("run_frontier_max_nodes", 8000))
+        # Learned unreachability: a frontier cell the player has walked up to
+        # this many separate times this episode without ever entering stops
+        # being a target until the next story flag fires. 0 disables. See
+        # _note_frontier_approaches.
+        self._run_frontier_retire_after = int(config.get("run_frontier_retire_approaches", 0))
         self._reset_run_frontier()
 
         # Go-Explore frontier snapshot capture (opt-in via goexplore_enabled).
@@ -1234,8 +883,13 @@ class PyBoyEnvironment(gym.Env):
         self.render = True
 
     def _handle_action(self, action):
-        self.button = self.actions[action]
-        press = self.button if self.button not in self.ignored_buttons else None
+        self._press(self.actions[action])
+
+    def _press(self, button):
+        """Advance the emulator one step pressing ``button`` (NOOP_BUTTON for
+        none). Not limited to the policy's action set."""
+        self.button = button
+        press = button if button and button not in self.ignored_buttons else None
         if self._game_options is not None:
             self.pyboy.memory[W_OPTIONS] = int(self._game_options)
         if self._stepper is not None:
@@ -1250,9 +904,15 @@ class PyBoyEnvironment(gym.Env):
         self.steps += 1
 
     def step(self, action):
+        return self.step_button(self.actions[action])
+
+    def step_button(self, button):
+        """``step`` by button name. Accepts NOOP_BUTTON, which the policy's
+        action set no longer has: replays (tools/llm_agent) use it for the
+        reset baseline press recorded at a run-resume boundary."""
         self._maybe_buffer_precheckpoint_state()
         self._maybe_buffer_rc_state()
-        self._handle_action(action)
+        self._press(button)
         self._calculate_fitness()
         if self._goexplore_enabled:
             self._maybe_capture_frontier(self._last_env_vars)
@@ -1306,51 +966,38 @@ class PyBoyEnvironment(gym.Env):
         image = self.get_screen_image()
         rc = self.reward_calculator
         env_vars = self.ram.get_variables()
-        if self._run_frontier_enabled:
-            env_vars["run_frontier_distance"] = self._run_frontier(rc, env_vars)[0]
         env_vars["last_step_frames"] = self.last_step_frames
         env_vars["exit_sense"] = self._exit_sense(rc, env_vars)
-        # Verified script / UI state bytes come from env_vars now (see
-        # RAM_MAPPING.md). One read per step rather than four.
+        outcome = self._event_log.observe(
+            env_vars,
+            self.button,
+            self.steps,
+            {"whiteouts": rc.whiteouts, "heals": rc._episode_heals},
+            valid=is_ram_state_valid(env_vars),
+        )
+        current_map_id = None
+        if self._map_id_dropout > 0.0 and self._obs_rng.random() < self._map_id_dropout:
+            current_map_id = 0  # hidden: the policy has to place itself from what it sees
         ram = _build_ram_vector(
             env_vars,
-            rc.explored_tile_count(),
-            len(rc.goals._maps_seen_this_episode),
-            rc.n_pokedex_goals_completed(),
-            rc.n_level_goals_completed(),
-            rc.n_flag_goals_completed(),
-            rc.n_map_goals_completed(),
-            (
-                env_vars["script_byte"],
-                env_vars["ui_byte"],
-                env_vars["map_handler_byte"],
-            ),
-            rc.recent_maps_visited(),
-            visited_mask=rc.local_visited_mask(env_vars),
-            frontier_dir=self._frontier_dir(rc, env_vars),
-            collision_field=self._collision_field.local_field(
+            stagnation_clock=rc.stagnation_fraction(),
+            outcome=outcome,
+            current_map_id=current_map_id,
+            events=self._event_log.encode(self.steps),
+            grid_classes=self._collision_field.screen_classes(
                 self.pyboy.memory,
                 env_vars,
-                COLLISION_FIELD_RADIUS,
                 npc_tiles=env_vars.get("npc_tiles", ()),
             ),
-            stagnation_clock=rc.stagnation_fraction(),
+            grid_visited=rc.screen_visited(
+                env_vars,
+                obs_layout.GRID_ROWS,
+                obs_layout.GRID_COLS,
+                obs_layout.GRID_PLAYER_ROW,
+                obs_layout.GRID_PLAYER_COL,
+            ),
         )
         return {"image": image, "ram": ram}
-
-    def _frontier_dir(self, rc, env_vars):
-        direction = rc.frontier_direction(env_vars)
-        if not self._frontier_path_fallback or direction[0] or direction[1]:
-            return direction
-        if env_vars.get("script_active", False) or not is_ram_state_valid(env_vars):
-            return direction
-        _dist, field, node = self._run_frontier(rc, env_vars)
-        if field is None:
-            return direction
-        path_dir = RomCollisionField.descent_direction(field, node)
-        if path_dir is None:
-            return direction
-        return [path_dir[0], path_dir[1], direction[2]]
 
     def _exit_sense(self, rc, env_vars):
         """(dir_x, dir_y, distance) to the nearest way into a map not yet
@@ -1378,7 +1025,9 @@ class PyBoyEnvironment(gym.Env):
                 cells = exits.get((b, n))
                 if cells is None:
                     cells = exits[(b, n)] = {
-                        (wx, wy) for wx, wy, g, m in cf.warps(b, n) if (g, m) not in explored
+                        (wx, wy)
+                        for wx, wy, g, m in cf.usable_warps(self.pyboy.memory, b, n)
+                        if (g, m) not in explored
                     }
                 return (x, y) in cells
 
@@ -1405,17 +1054,24 @@ class PyBoyEnvironment(gym.Env):
         self._rf_blockers = {}
         self._rf_epoch = 0
         self._rf_rare = {}
+        self._reset_frontier_retirement()
+
+    def _reset_frontier_retirement(self):
+        self._rf_approaches = {}
+        self._rf_retired = set()
+        self._rf_adjacent = set()
 
     def _run_frontier_target(self, rc):
         visited = rc._ever_visited_cells_this_episode
         cell_key = self.visit_archive.cell_key
         rare = self._rf_rare
+        retired = self._rf_retired
         threshold = self._run_frontier_rare_rate
         archive = self.visit_archive
 
         def is_target(b, n, x, y):
             cell = cell_key(b, n, x, y)
-            if cell in visited:
+            if cell in visited or cell in retired:
                 return False
             # Rarity is frozen per episode (first look) so the potential stays
             # a function of state even when the archive is re-broadcast.
@@ -1435,8 +1091,9 @@ class PyBoyEnvironment(gym.Env):
         changed = False
         if epoch != self._rf_epoch:
             self._rf_epoch = epoch
-            changed = bool(self._rf_blockers)
+            changed = bool(self._rf_blockers) or bool(self._rf_retired)
             self._rf_blockers = {}
+            self._reset_frontier_retirement()
         mp = (int(env_vars["map_bank"]), int(env_vars["map_num"]))
         px, py = int(env_vars["X"]), int(env_vars["Y"])
         live = {(x, y) for x, y, moving in env_vars.get("npc_objects", ()) if not moving}
@@ -1449,6 +1106,37 @@ class PyBoyEnvironment(gym.Env):
             known |= live
             changed = True
         return changed
+
+    def _note_frontier_approaches(self, node, is_target):
+        """Count arrivals beside each frontier cell; retire one approached
+        run_frontier_retire_approaches times without being entered.
+
+        An arrival is the step a cell becomes 4-adjacent to the player after
+        not being adjacent, so standing still or walking along its edge
+        counts once. A cell that keeps being approached and never entered
+        is one the game will not let the player into (a scripted push-back,
+        an NPC that steps into the way, a ledge facing the wrong way). Names
+        no map or tile: it is the field learning, within the episode, which
+        frontier is not reachable from here. Script steps never reach this
+        (_run_frontier returns first), so a push-back separates arrivals."""
+        if self._run_frontier_retire_after <= 0:
+            return
+        (b, n), px, py = node
+        cell_key = self.visit_archive.cell_key
+        here = cell_key(b, n, px, py)
+        adjacent = set()
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            x, y = px + dx, py + dy
+            if x < 0 or y < 0:
+                continue
+            cell = cell_key(b, n, x, y)
+            if cell != here and is_target(b, n, x, y):
+                adjacent.add(cell)
+        for cell in adjacent - self._rf_adjacent:
+            count = self._rf_approaches[cell] = self._rf_approaches.get(cell, 0) + 1
+            if count >= self._run_frontier_retire_after:
+                self._rf_retired.add(cell)
+        self._rf_adjacent = adjacent - self._rf_retired
 
     def _run_frontier(self, rc, env_vars):
         """(distance, field, player_node) for the run-frontier distance field.
@@ -1464,14 +1152,16 @@ class PyBoyEnvironment(gym.Env):
             int(env_vars["Y"]),
         )
         blockers_changed = self._update_npc_blockers(rc, env_vars)
-        key = len(rc._ever_visited_cells_this_episode)
+        is_target = self._run_frontier_target(rc)
+        self._note_frontier_approaches(node, is_target)
+        key = (len(rc._ever_visited_cells_this_episode), len(self._rf_retired))
         field = self._rf_field
         if field is None or blockers_changed or key != self._rf_key or node not in field[1]:
             blocked = {(mp, x, y) for mp, cells in self._rf_blockers.items() for x, y in cells}
             field = self._collision_field.distance_field(
                 self.pyboy.memory,
                 env_vars,
-                self._run_frontier_target(rc),
+                is_target,
                 blocked=blocked,
                 max_nodes=self._run_frontier_max_nodes,
             )
@@ -1510,9 +1200,10 @@ class PyBoyEnvironment(gym.Env):
         self._rc_captured_flags_this_episode = set()
         self._rc_maps_seen_this_episode = set()
         self._reset_run_frontier()
+        self._event_log.reset()
         if self._stepper is not None:
             self._stepper.new_episode()
-        self._handle_action(0)
+        self._press(NOOP_BUTTON)
         self.steps = 0
         self.episode += 1
         self.render = True  # the screen image is always the observation
@@ -1567,9 +1258,7 @@ class PyBoyEnvironment(gym.Env):
             # so a tile's pixels reached into its neighbours' patch vectors.
             # This changes EVERY observation, so pre-change checkpoints, demos
             # and recordings are not comparable with anything after it.
-            numpy_image = np.array(
-                pil_image.resize((new_width, new_height), OBS_RESIZE_FILTER)
-            )
+            numpy_image = np.array(pil_image.resize((new_width, new_height), OBS_RESIZE_FILTER))
 
         if use_grayscale:
             numpy_image = np.array(Image.fromarray(numpy_image).convert("L"))

@@ -41,22 +41,19 @@ from PoliwhiRL.environment.rewards import is_ram_state_valid
 from PoliwhiRL.environment.vec_env import _load_actions_file
 
 
-# Action ordering matches env.actions in gym_env.py: noop, A, B, left,
-# right, up, down, start, select. Bias toward directional movement and A
-# so the walker can push through dialogs (Mr. Pokémon, Elm, etc.) and
-# explore. start/select kept at near-zero — the action mask would block
-# them anyway in most stages.
+# Action ordering matches env.actions in gym_env.py: A, B, left, right,
+# up, down, start. Bias toward directional movement and A so the walker can
+# push through dialogs (Mr. Pokémon, Elm, etc.) and explore. start kept
+# near-zero.
 _ACTION_PROBS = np.array(
     [
-        0.05,  # noop
-        0.15,  # A
+        0.175,  # A
         0.05,  # B
         0.175,  # left
         0.175,  # right
         0.175,  # up
         0.175,  # down
-        0.025,  # start
-        0.025,  # select
+        0.075,  # start
     ],
     dtype=np.float64,
 )

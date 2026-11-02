@@ -6,6 +6,8 @@ import types
 import unittest
 
 from PoliwhiRL.environment.RAM import RAMManagement
+from PoliwhiRL.environment.gym_env import PyBoyEnvironment
+from PoliwhiRL.environment.visit_archive import quantise
 from PoliwhiRL.environment.rewards import Rewards
 from PoliwhiRL.environment.rom_collision import RomCollisionField
 from tests.test_step_penalty import _base_config, _env_vars
@@ -142,6 +144,87 @@ class TestPotentialShaping(unittest.TestCase):
         ev = dict(ev, party_resources=(0.5, 1.0, 0.5, 1.0, 1 / 6))
         rw.calculate_reward(ev, "")
         self.assertAlmostEqual(rw.get_episode_breakdown()["resource_potential"], -5.0)
+
+    def test_shaping_gamma_defaults_to_ppo_gamma(self):
+        self.assertEqual(self._rw(ppo_gamma=0.99)._potential_gamma, 0.99)
+        self.assertEqual(
+            self._rw(ppo_gamma=0.99, potential_shaping_gamma=1.0)._potential_gamma, 1.0
+        )
+
+    def test_terminal_refund_zeroes_the_absorbing_potential(self):
+        rw = self._rw(ppo_gamma=0.9, run_frontier_potential_coef=10.0)
+        rw._frontier_potential_shaping({"run_frontier_distance": 128})
+        rw._frontier_potential_shaping({"run_frontier_distance": 0})
+        self.assertAlmostEqual(rw._terminal_potential_refund(), -0.9 * 10.0)
+        self.assertEqual(rw._terminal_potential_refund(), 0.0)  # paid once
+
+    def test_discounted_shaping_is_path_invariant_with_refund(self):
+        # Hovering beside the frontier must not beat leaving it: with the
+        # refund, the discounted shaped return is -phi(s_0) on every path.
+        gamma = 0.9
+
+        def ret(distances):
+            rw = self._rw(ppo_gamma=gamma, run_frontier_potential_coef=10.0)
+            paid = [
+                rw._frontier_potential_shaping({"run_frontier_distance": d}) for d in distances
+            ]
+            paid[-1] += rw._terminal_potential_refund()
+            # paid[0] is the baseline step; the shaped transitions start at 1.
+            return sum(gamma ** (t - 1) * r for t, r in enumerate(paid) if t)
+
+        hover = ret([256, 0, 0, 0, 0, 0, 0])
+        leave = ret([256, 0, 256, 256])
+        self.assertAlmostEqual(hover, leave)
+        self.assertAlmostEqual(hover, 0.0)  # phi(d=256) = 0
+
+    def test_budget_truncation_keeps_the_potential(self):
+        rw = self._rw(ppo_gamma=0.9, resource_potential_coef=20.0, episode_length=2)
+        ev = _env_vars()
+        ev["party_resources"] = (1.0, 1.0, 1.0, 1.0, 1 / 6)
+        for _ in range(3):
+            rw.calculate_reward(ev, "")
+        self.assertEqual(rw.truncation_cause, "budget")
+        # Two held transitions at gamma 0.9, no refund: 2 * (0.9 - 1) * 20.
+        self.assertAlmostEqual(rw.get_episode_breakdown()["resource_potential"], -4.0)
+
+
+class TestFrontierRetirement(unittest.TestCase):
+    TARGET = (1, 1, 2, 4)  # cell holding tiles (4-5, 8-9)
+
+    def _env(self, after):
+        env = object.__new__(PyBoyEnvironment)
+        env._run_frontier_retire_after = after
+        env.visit_archive = types.SimpleNamespace(cell_key=quantise)
+        env._reset_frontier_retirement()
+        return env
+
+    def _is_target(self, env):
+        return lambda b, n, x, y: (
+            quantise(b, n, x, y) == self.TARGET and self.TARGET not in env._rf_retired
+        )
+
+    def _walk(self, env, tiles):
+        for x, y in tiles:
+            env._note_frontier_approaches(((1, 1), x, y), self._is_target(env))
+
+    def test_pushback_loop_retires_the_cell(self):
+        env = self._env(after=3)
+        # Arrive beside (4, 8), get pushed back two tiles, repeat.
+        self._walk(env, [(4, 5), (4, 6), (4, 7), (4, 7), (4, 5), (4, 7), (4, 5)])
+        self.assertNotIn(self.TARGET, env._rf_retired)
+        self._walk(env, [(4, 7)])
+        self.assertIn(self.TARGET, env._rf_retired)
+
+    def test_standing_or_walking_along_the_edge_counts_once(self):
+        env = self._env(after=2)
+        self._walk(env, [(4, 7)] * 10 + [(5, 7), (6, 8), (6, 9)])
+        self.assertEqual(env._rf_approaches[self.TARGET], 1)
+        self.assertNotIn(self.TARGET, env._rf_retired)
+
+    def test_disabled_by_default(self):
+        env = self._env(after=0)
+        self._walk(env, [(4, 7), (4, 5)] * 20)
+        self.assertEqual(env._rf_retired, set())
 
 
 if __name__ == "__main__":

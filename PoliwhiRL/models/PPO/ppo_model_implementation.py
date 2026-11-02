@@ -6,7 +6,14 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.optim.lr_scheduler import CosineAnnealingLR, LambdaLR
 
+from PoliwhiRL.environment import obs_layout
 from PoliwhiRL.models.PPO.PPOTransformer import PPOTransformer
+
+# Where the previous action's outcome one-hot sits in the observation vector.
+OUTCOME_SLICE = slice(
+    obs_layout.FEATURE_INDEX["last_outcome_" + obs_layout.OUTCOME_CLASSES[0]],
+    obs_layout.FEATURE_INDEX["last_outcome_" + obs_layout.OUTCOME_CLASSES[-1]] + 1,
+)
 
 
 # Diagnostic grouping of the actor-critic parameters by name prefix, for the
@@ -17,8 +24,8 @@ from PoliwhiRL.models.PPO.PPOTransformer import PPOTransformer
 _GRAD_NORM_GROUPS = (
     ("grad_norm_cnn", ("cnn.",)),
     ("grad_norm_ram", ("ram_encoder.", "fuse")),
-    ("grad_norm_trunk", ("transformer_blocks.",)),
-    ("grad_norm_heads", ("fc_actor", "fc_critic")),
+    ("grad_norm_trunk", ("blocks.", "events.", "final_norm")),
+    ("grad_norm_heads", ("fc_actor", "fc_critic", "outcome_head")),
 )
 
 
@@ -185,6 +192,9 @@ class PPOModel:
         ram_dim = int(self.config["ram_obs_dim"])
         d_ram = int(self.config.get("d_ram", 64))
         mem_len = int(self.config.get("mem_len", 64))
+        # Weight of the auxiliary next-outcome loss (see
+        # PPOTransformer.outcome_head); 0 disables it.
+        self.aux_outcome_coef = float(self.config.get("aux_outcome_coef", 0.1))
         # Trunk geometry is now explicitly config-driven rather than falling
         # through to the PPOTransformer constructor defaults (which silently
         # gave a 2-layer/4-head/128-wide trunk regardless of the "4-layer"
@@ -201,11 +211,8 @@ class PPOModel:
         # module to eval() during rollout. Keep it at 0 unless a caller adds
         # eval/train-mode discipline around collection vs update.
         dropout = float(self.config.get("ppo_dropout", 0.0))
-        # RAM-encoder shape, config-driven on the same principle as the geometry
-        # above. These defaults ARE the design: a config that mentions neither
-        # key gets a 192-wide RAM branch with a LayerNorm over its input vector.
-        ram_hidden_dim = int(self.config.get("ram_hidden_dim", 192))
-        ram_input_norm = bool(self.config.get("ram_input_norm", True))
+        # Hidden width of the RAM encoder's one hidden layer.
+        ram_hidden_dim = int(self.config.get("ram_hidden_dim", 128))
         self.actor_critic = PPOTransformer(
             self.input_shape,
             self.action_size,
@@ -217,7 +224,6 @@ class PPOModel:
             mem_len=mem_len,
             dropout=dropout,
             ram_hidden_dim=ram_hidden_dim,
-            ram_input_norm=ram_input_norm,
         ).to(self.device)
 
     def _initialize_optimizers(self):
@@ -279,13 +285,43 @@ class PPOModel:
 
     def update(self, data, step):
         actor_loss, critic_loss, entropy_loss, approx_kl = self._compute_ppo_losses(data, step)
-        loss = actor_loss + critic_loss + entropy_loss
+        aux_loss = self._aux_outcome_loss(data)
+        loss = actor_loss + critic_loss + entropy_loss + aux_loss
         # The separate-gradient-budget path wants the UNIT-coefficient entropy
         # term (stashed by _compute_ppo_losses), not entropy_loss: see
         # _update_networks for why the coefficient must be applied AFTER that
         # budget's clip rather than before it.
-        self._update_networks(actor_loss + critic_loss, self._unit_entropy_loss)
+        self._update_networks(actor_loss + critic_loss + aux_loss, self._unit_entropy_loss)
         return loss.item(), approx_kl
+
+    def _aux_outcome_loss(self, data):
+        """Cross-entropy of the outcome head on the segment just forwarded by
+        _compute_ppo_losses: from the hidden state at t and the action taken
+        there, predict the outcome class the observation at t+1 reports. The
+        segment's last position (no t+1 in the segment) and positions where
+        the episode ended are excluded."""
+        hidden = getattr(self.actor_critic, "last_hidden", None)
+        if self.aux_outcome_coef <= 0.0 or hidden is None or hidden.size(1) < 2:
+            return (
+                hidden.new_zeros(()) if hidden is not None else torch.zeros((), device=self.device)
+            )
+        outcomes = data["ram_states"][:, 1:, OUTCOME_SLICE]  # (B, T-1, N_OUTCOMES)
+        target = outcomes.argmax(dim=-1)
+        valid = outcomes.sum(dim=-1) > 0
+        dones = data.get("dones")
+        if dones is not None:
+            valid = valid & ~dones[:, :-1].to(torch.bool)
+        logits = self.actor_critic.predict_outcome(hidden[:, :-1], data["actions"][:, :-1])
+        if not bool(valid.any()):
+            return logits.sum() * 0.0
+        ce = nn.functional.cross_entropy(logits[valid], target[valid])
+        with torch.no_grad():
+            acc = (logits[valid].argmax(-1) == target[valid]).float().mean()
+        diag = getattr(self, "last_update_diag", None)
+        if isinstance(diag, dict):
+            diag["aux_outcome_loss"] = float(ce.detach().item())
+            diag["aux_outcome_acc"] = float(acc.item())
+        return self.aux_outcome_coef * ce
 
     def _get_entropy_coef(self, step):
         # Linear decay from initial to min over the planned budget. `step` is

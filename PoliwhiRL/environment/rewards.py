@@ -73,7 +73,7 @@ Reward sources, in order of intended magnitude:
     territory always beats re-covering the known region. Both flat and
     episodic (no run-wide decay).
     The policy also sees an egocentric per-episode visited mask
-    (local_visited_mask) so it can perceive "which nearby cells are still
+    (screen_visited, a grid layer) so it can perceive "which nearby cells are still
     fresh this episode" directly instead of only inferring it from reward.
 
   Step penalty (constant, small):
@@ -105,7 +105,7 @@ from PoliwhiRL.checkpoints import (
     is_recordable_checkpoint,
 )
 from .goals import GoalsManager
-from .visit_archive import VisitArchive, CELL_SIZE, map_rung_id
+from .visit_archive import VisitArchive, map_rung_id, trainer_rung_id
 from .domain_reward_balancer import DomainRewardBalancer, discovery_domain
 
 _VALID_BATTLE_TYPES = (0, 1, 2)
@@ -211,6 +211,7 @@ class Rewards:
         # the next steps instead of being clipped away.
         self._flag_milestone_price = {}
         self._map_milestone_price = {}
+        self._trainer_milestone_price = {}
         for milestone in config.get("story_milestones", []) or []:
             price = float(milestone["reward"])
             if milestone["type"] == "flag":
@@ -224,8 +225,12 @@ class Rewards:
             elif milestone["type"] == "map":
                 key = (int(milestone["map_bank"]), int(milestone["map_num"]))
                 self._map_milestone_price[key] = price
+            elif milestone["type"] == "trainer":
+                # First battle this episode against a trainer class (a gym
+                # leader), won or lost; see _trainer_milestone_bonus.
+                self._trainer_milestone_price[int(milestone["trainer_class"])] = price
             else:
-                raise ValueError(f"story milestone type must be flag or map: {milestone}")
+                raise ValueError(f"story milestone type must be flag, map or trainer: {milestone}")
         self.map_goal_reward = config.get("map_goal_reward", 250)
         self.maps_visited_reward = config.get("maps_visited_reward", 0)
         self.pokedex_owned_reward = config.get("pokedex_owned_reward", 150)
@@ -496,29 +501,22 @@ class Rewards:
         # [(bit, run_wide_fire_count), ...] fired THIS step (see
         # _detect_event_fires). Cleared every step in calculate_reward.
         self._last_step_event_fires = []
-        # Egocentric local visited-this-episode mask exposed to the policy
-        # (see local_visited_mask): a (2R+1)x(2R+1) grid of cells centred on
-        # the player, 1 where already visited this episode. Resets every
-        # episode; fully egocentric so the "move toward the fresh cells"
-        # skill transfers to any map.
-        self._visited_mask_radius = int(config.get("visited_mask_radius", 2))
-        # Egocentric per-episode frontier-direction sense (see
-        # frontier_direction): a wider window than the fixed mask, collapsed
-        # into a single unit vector pointing at unexplored-this-episode
-        # ground plus a local-saturation scalar. 0 disables the feature.
-        self._frontier_sense_radius = int(config.get("frontier_sense_radius", 6))
 
         self.whiteout_penalty = config.get("whiteout_penalty", -100)
 
         # ---- Potential-based shaping (Ng et al. 1999) ----
         # F = gamma * Phi(s') - Phi(s) with gamma = potential_shaping_gamma,
-        # default 1.0: any loop through states then telescopes to exactly 0,
-        # so neither term can be farmed by cycling; they only make the
-        # direction of real progress visible earlier than the sparse reward.
-        # Not the PPO gamma: at 0.999 holding a potential Phi leaks
-        # (1 - gamma) * Phi per step — a standing ~0.025/step cost near the
-        # frontier (measured -37 over 1.5k steps), i.e. a bias toward staying
-        # FAR from fresh ground over a 49k-step episode.
+        # default ppo_gamma. Shaping is policy-invariant only when its gamma
+        # is the learner's discount AND the absorbing state has Phi = 0 (Ng
+        # et al. 1999); a zero-bootstrap terminal therefore refunds
+        # gamma * Phi(s_T) (see _terminal_potential_refund). The undiscounted
+        # sum "leaks" (1 - gamma) * Phi per step, but PPO optimises the
+        # discounted return, where that leak is exactly what cancels out.
+        # The previous default of 1.0 under a 0.999 PPO gamma was the
+        # non-invariant form: it paid ~(1 - gamma) * Phi per step for
+        # standing next to the nearest frontier cell, reachable or not, and
+        # in open_world_v5 that was the only non-zero reward in stagnation
+        # tails (Route 32 push-back gate, Ruins chambers).
         # Run-frontier potential: Phi = c * (1 - min(d, H) / H), d = path
         # distance to the nearest run-frontier cell (env-computed, see
         # PyBoyEnvironment._run_frontier). Phi is held at its last value when
@@ -528,7 +526,9 @@ class Rewards:
         # Healing at a Pokémon Center pays what the fight cost, getting
         # depleted costs it; a deplete/heal loop nets zero, so it rewards
         # staying battle-ready, never grinding heals.
-        self._potential_gamma = float(config.get("potential_shaping_gamma", 1.0))
+        self._potential_gamma = float(
+            config.get("potential_shaping_gamma", config.get("ppo_gamma", 1.0))
+        )
         self.run_frontier_potential_coef = float(config.get("run_frontier_potential_coef", 0.0))
         self.run_frontier_horizon = float(config.get("run_frontier_potential_horizon", 256))
         self.resource_potential_coef = float(config.get("resource_potential_coef", 0.0))
@@ -682,6 +682,10 @@ class Rewards:
         # series at all — and time-to-rung vs episode budget is the trigger
         # metric for reviving snapshot seeding.
         self.flag_fire_step_log = []
+        # Same, for map and trainer story milestones: [rung id, step] per
+        # first fire this episode (see visit_archive map_rung_id /
+        # trainer_rung_id). Backs first-honest recordings and the report.
+        self.milestone_fire_step_log = []
 
         # Per-source reward accumulators for diagnostic logging.
         self._episode_breakdown = {
@@ -756,6 +760,7 @@ class Rewards:
         self.whiteouts = 0
         self._reset_episode_diagnostics()
         self._milestone_start_map = None
+        self._trainer_battle_open = False
         self._milestone_payout_this_step = 0.0
         self._clip_carry = 0.0
 
@@ -845,6 +850,7 @@ class Rewards:
         self.whiteouts = 0
         self._reset_episode_diagnostics()
         self._milestone_start_map = None
+        self._trainer_battle_open = False
         self._milestone_payout_this_step = 0.0
         self._clip_carry = 0.0
         self._novel_cells_this_episode = set()
@@ -882,6 +888,7 @@ class Rewards:
         self._episode_max_level = 0
         self._episode_max_key_items = 0
         self.flag_fire_step_log = []
+        self.milestone_fire_step_log = []
         for key in self._episode_breakdown:
             self._episode_breakdown[key] = 0.0
         self._prev_battle_type = None
@@ -1053,6 +1060,9 @@ class Rewards:
             maps_visited_fires = self.goals.check_maps_visited_goals()
             map_fires = self.goals.check_map_goals(mb, mn)
             self.goals.check_flag_goals(env_vars["story_flags"])
+            self.goals.check_trainer_goals(
+                env_vars.get("battle_type", 0), env_vars.get("other_trainer_class", 0)
+            )
             party_size, party_level, _party_hp, party_exp = env_vars["party_info"]
             self.goals.check_pokedex_goals(env_vars["pokedex_seen"], env_vars["pokedex_owned"])
             self.goals.check_level_goals(party_size, party_level)
@@ -1062,6 +1072,7 @@ class Rewards:
             r_flag = self._global_flag_progress_bonus(env_vars["story_flags"])
             r_checkpoint = self._last_checkpoint_progress_reward
             r_map_milestone = self._map_milestone_bonus(env_vars)
+            r_map_milestone += self._trainer_milestone_bonus(env_vars)
             r_flag += r_map_milestone
             r_checkpoint += r_map_milestone
             self._milestone_payout_this_step = r_checkpoint
@@ -1180,6 +1191,7 @@ class Rewards:
             rung = (
                 self.n_map_goals_completed()
                 + self.n_flag_goals_completed()
+                + self.goals.trainer_goals_completed
                 + self.n_pokedex_goals_completed()
                 + self.n_level_goals_completed()
             )
@@ -1296,6 +1308,10 @@ class Rewards:
             self.truncated = True
             self.truncation_cause = "corrupt"
 
+        if self.done and self.truncation_cause != "budget":
+            # Every cause but "budget" is a zero-bootstrap terminal.
+            total += self._terminal_potential_refund()
+
         raw_total = float(total)
         rounded_total = raw_total
         if self.reward_round_dp is not None:
@@ -1329,6 +1345,26 @@ class Rewards:
         if prev is None:
             return 0.0
         return self._potential_gamma * phi - prev
+
+    def _terminal_potential_refund(self):
+        """-gamma * Phi(s_T) for each potential, paid once on a terminal the
+        agent does not bootstrap: the absorbing state has Phi = 0, so the
+        final transition is 0 - Phi(s_{T-1}) rather than the
+        gamma * Phi(s_T) - Phi(s_{T-1}) already paid this step. Without it
+        an episode cut off beside high potential keeps that potential as
+        reward."""
+        refund = 0.0
+        for attr, key in (
+            ("_prev_frontier_potential", "frontier_potential"),
+            ("_prev_resource_potential", "resource_potential"),
+        ):
+            phi = getattr(self, attr)
+            if phi:
+                r = -self._potential_gamma * phi
+                self._episode_breakdown[key] += r
+                refund += r
+            setattr(self, attr, None)
+        return refund
 
     def _frontier_potential_shaping(self, env_vars):
         if not self.run_frontier_potential_coef:
@@ -1546,12 +1582,50 @@ class Rewards:
             return 0.0
         self._milestone_thresholds_paid.add(mkey)
         self._checkpoint_fires_pending.add(rung)
+        self.milestone_fire_step_log.append([rung, int(self.steps)])
         if self.episode_seeded:
             n = self.visit_archive.checkpoint_fire_count(rung, seeded=True)
             return self.seeded_checkpoint_progress_reward / math.sqrt(1.0 + n)
         if self.checkpoint_competence_gating:
             return price * self.competence_scale(rung)
         n = self.visit_archive.checkpoint_fire_count(rung, seeded=False)
+        return price * max(self.honest_checkpoint_reward_floor, 1.0 / math.sqrt(1.0 + n))
+
+    def _trainer_milestone_bonus(self, env_vars):
+        """First battle this episode against a configured trainer class (a
+        gym leader), won or lost: reaching and engaging the leader is the
+        rung before the badge. Detected on the battle_type 0 -> 2 opening
+        (``_prev_battle_type`` is still last step's value here, since
+        _battle_progress runs later in the step), and on the following
+        battle steps in case the class byte lands a step after the mode
+        byte. A battle already running at episode start never pays. Not
+        competence-gated (no honest rate is kept for trainer rungs): it
+        depletes with run-wide reaches like an ungated checkpoint, and
+        seeded reaches pay the seeded checkpoint price."""
+        if not self._trainer_milestone_price:
+            return 0.0
+        cur_bt = int(env_vars.get("battle_type", 0))
+        if cur_bt != 2:
+            self._trainer_battle_open = False
+            return 0.0
+        if self._prev_battle_type == 0:
+            self._trainer_battle_open = True
+        if not getattr(self, "_trainer_battle_open", False):
+            return 0.0
+        cls = int(env_vars.get("other_trainer_class", 0))
+        price = self._trainer_milestone_price.get(cls)
+        if price is None:
+            return 0.0
+        rung = trainer_rung_id(cls)
+        mkey = ("checkpoint", rung)
+        if mkey in self._milestone_thresholds_paid:
+            return 0.0
+        self._milestone_thresholds_paid.add(mkey)
+        self._checkpoint_fires_pending.add(rung)
+        self.milestone_fire_step_log.append([rung, int(self.steps)])
+        n = self.visit_archive.checkpoint_fire_count(rung, seeded=self.episode_seeded)
+        if self.episode_seeded:
+            return self.seeded_checkpoint_progress_reward / math.sqrt(1.0 + n)
         return price * max(self.honest_checkpoint_reward_floor, 1.0 / math.sqrt(1.0 + n))
 
     def competence_scale(self, flag_num):
@@ -2423,91 +2497,27 @@ class Rewards:
         )
         return max(walk, battle)
 
-    def local_visited_mask(self, env_vars):
-        """Egocentric (2R+1)x(2R+1) grid, row-major, of whether each nearby
-        cell has been visited THIS episode (1.0) or is still fresh (0.0),
-        centred on the player's current cell (which is always 1.0 once
-        stepped onto). ``R = _visited_mask_radius``.
+    def screen_visited(self, env_vars, rows, cols, player_row, player_col):
+        """Row-major ``rows x cols`` grid over the screen (one cell per player
+        step, the player at ``(player_row, player_col)``): 1.0 where that
+        cell was visited THIS episode. The policy's "where have I been
+        around me" sense, in the same frame as the screen grid's terrain.
 
-        This is the policy's per-episode "where have I been near me" memory:
-        it resets every episode and is fully egocentric, so the skill it
-        teaches — "move toward the 0s" — transfers to any map rather than
-        encoding a fixed route. Replaces the old run-wide global visit count
-        and directional frontier-potential features (deleted: they exposed
-        training-wide global knowledge and an obstacle-lure artefact).
-
-        Read-only: a lookahead over ``_ever_visited_cells_this_episode`` (the
-        true, monotonic episode history — NOT the paid-this-epoch gate a story
-        flag re-opens), never a visit. During a scripted overlay the player
-        position is stale, so return all-zeros (nothing meaningful to
-        report)."""
-        R = self._visited_mask_radius
-        n = 2 * R + 1
+        Reads ``_ever_visited_cells_this_episode`` (the monotonic episode
+        history, not the paid gate a story flag re-opens), quantised to the
+        visit archive's cells. All zeros during a scripted overlay, when the
+        position is stale."""
         if env_vars.get("script_active", False):
-            return [0.0] * (n * n)
+            return [0.0] * (rows * cols)
         mb, mn = env_vars["map_bank"], env_vars["map_num"]
-        x, y = env_vars["X"], env_vars["Y"]
-        out = []
-        for dy in range(-R, R + 1):
-            for dx in range(-R, R + 1):
-                cell = self.visit_archive.cell_key(mb, mn, x + dx * CELL_SIZE, y + dy * CELL_SIZE)
-                out.append(1.0 if cell in self._ever_visited_cells_this_episode else 0.0)
-        return out
-
-    def frontier_direction(self, env_vars):
-        """Egocentric, per-episode exploration gradient. Returns
-        ``[dir_x, dir_y, local_saturation]``:
-
-        - ``(dir_x, dir_y)``: a unit vector, in egocentric map axes, pointing
-          toward the mass of cells NOT yet visited this episode within
-          ``_frontier_sense_radius`` cells, inverse-square weighted so the
-          nearest unexplored opening dominates. ``(0, 0)`` when the window is
-          fully fresh or symmetrically swept (no directional gradient).
-        - ``local_saturation`` in ``[0, 1]``: fraction of the window already
-          visited this episode — how boxed-in the agent is by its own trail.
-
-        This is the longer-range companion to ``local_visited_mask``: the mask
-        is a fixed 5x5 the transformer reads cell-by-cell; this collapses a
-        wider window into one directional push so the agent can escape a
-        fully-covered pocket toward unexplored ground. It reads only
-        ``_novel_cells_this_episode`` (which resets every episode) and emits a
-        relative direction, so it teaches a transferable "head toward the
-        unexplored" skill rather than a fixed route. Wall cells read as
-        unvisited (no walkability info here); symmetric walls cancel and the
-        CNN sees the real tilemap, so this stays a soft prior.
-
-        Read-only lookahead; all-zeros during scripted overlays (position is
-        stale) or when the feature is disabled (radius 0)."""
-        R = self._frontier_sense_radius
-        if R <= 0 or env_vars.get("script_active", False):
-            return [0.0, 0.0, 0.0]
-        mb, mn = env_vars["map_bank"], env_vars["map_num"]
-        x, y = env_vars["X"], env_vars["Y"]
-        vx = vy = 0.0
-        visited = 0
-        total = 0
-        for dy in range(-R, R + 1):
-            for dx in range(-R, R + 1):
-                if dx == 0 and dy == 0:
-                    continue
-                total += 1
-                cell = self.visit_archive.cell_key(mb, mn, x + dx * CELL_SIZE, y + dy * CELL_SIZE)
-                # True episode history (not the flag-re-opened paid gate), so
-                # the gradient keeps pointing at genuinely-unvisited ground.
-                if cell in self._ever_visited_cells_this_episode:
-                    visited += 1
-                else:
-                    w = 1.0 / float(dx * dx + dy * dy)
-                    vx += w * dx
-                    vy += w * dy
-        norm = math.hypot(vx, vy)
-        if norm > 1e-8:
-            vx /= norm
-            vy /= norm
-        else:
-            vx = vy = 0.0
-        saturation = float(visited) / float(total) if total else 0.0
-        return [vx, vy, saturation]
+        x, y = int(env_vars["X"]), int(env_vars["Y"])
+        seen = self._ever_visited_cells_this_episode
+        key = self.visit_archive.cell_key
+        return [
+            1.0 if key(mb, mn, x + c - player_col, y + r - player_row) in seen else 0.0
+            for r in range(rows)
+            for c in range(cols)
+        ]
 
     def n_location_goals_completed(self):
         return 0

@@ -469,33 +469,53 @@ class TestRAMObservationShape(unittest.TestCase):
             self.assertNotIn(key, RAM_FEATURE_KEYS, f"{key} should be removed")
 
     def test_script_state_features_present(self):
-        for key in (
-            "script_active",
-            "ui_state_walking_indoor",
-            "ui_state_walking_outdoor",
-            "ui_state_text_box",
-            "ui_state_transition",
-            "ui_state_other",
-            "map_handler_indoor",
-            "map_handler_outdoor",
-            "map_handler_script_active",
-            "map_handler_transition",
-            "map_handler_other",
-        ):
+        for key in ("script_active", "text_box_open"):
             self.assertIn(key, RAM_FEATURE_KEYS, f"{key} should be in feature list")
 
-    def test_enemy_hp_present(self):
-        self.assertIn("enemy_hp", RAM_FEATURE_KEYS)
+    def test_dropped_features_are_gone(self):
+        """2026-11-01 observation review: dead goal counters, categories fed
+        as /255 magnitudes, clamped absolute coordinates and duplicated
+        HP / UI features were dropped (see obs_layout.py)."""
+        for key in (
+            "x",
+            "y",
+            "map_num",
+            "map_bank",
+            "room",
+            "warp_number",
+            "game_hour",
+            "enemy_hp",
+            "party_hp",
+            "party_exp",
+            "n_flag_goals_completed",
+            "n_map_goals_completed",
+            "recent_map_bank_0",
+            "visited_local_0",
+            "frontier_dir_x",
+            "run_frontier_distance",
+            "map_handler_indoor",
+        ):
+            self.assertNotIn(key, RAM_FEATURE_KEYS, key)
+
+    def test_battle_only_features_are_zero_outside_battle(self):
+        from PoliwhiRL.environment.gym_env import _build_ram_vector
+
+        ev = dict(_env_vars(), script_byte=0, ui_byte=0)
+        ev["enemy_hp"], ev["enemy_max_hp"] = 5, 10
+        ev["player_move_pp"] = (30, 20, 10, 5)
+        vec = _build_ram_vector(ev)
+        for key in ("enemy_hp_ratio", "player_pp1", "player_pp4"):
+            self.assertEqual(vec[RAM_FEATURE_INDEX[key]], 0.0, key)
+        ev["battle_type"] = 1
+        vec = _build_ram_vector(ev)
+        self.assertAlmostEqual(vec[RAM_FEATURE_INDEX["enemy_hp_ratio"]], 0.5)
+        self.assertGreater(vec[RAM_FEATURE_INDEX["player_pp1"]], 0.0)
 
     def test_pokeball_count_present(self):
         """2026-10-23: promoted from debug-only (get_extended_variables) to
         the live observation so the policy can perceive this scarce,
         non-renewing-within-episode resource -- see RAM.get_variables."""
         self.assertIn("pokeball_count", RAM_FEATURE_KEYS)
-
-    def test_no_location_progress_counter(self):
-        self.assertNotIn("n_location_goals_completed", RAM_FEATURE_KEYS)
-        self.assertIn("n_flag_goals_completed", RAM_FEATURE_KEYS)
 
     def test_feature_index_is_consistent(self):
         self.assertEqual(len(set(RAM_FEATURE_INDEX.values())), len(RAM_FEATURE_KEYS))

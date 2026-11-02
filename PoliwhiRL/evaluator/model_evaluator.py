@@ -10,8 +10,6 @@ machinery is involved — it's a pure playthrough recorder.
 import os
 import random
 
-import numpy as np
-
 from PoliwhiRL.environment import PyBoyEnvironment as Env
 from PoliwhiRL.models.PPO import PPOModel
 import torch
@@ -126,10 +124,11 @@ def _run_single(model, config, episode_length, record_path, run_idx, total_runs)
         obs = env.get_observation()
         state, ram = obs["image"], obs["ram"]
 
-        sequence_length = config.get("sequence_length", 16)
-        state_seq = [state] * sequence_length
-        ram_seq = [ram] * sequence_length
-
+        # Single-frame forward with the memory carried across steps, matching
+        # the training rollout (vec_ppo_agent.py:884-892, 1005-1013). The
+        # trainable sequence_length only batches STORED steps for the BPTT
+        # update, so the inference window is length 1: a sliding window *and*
+        # carried mems shows the model the last L-1 frames twice in the key set.
         mems = model.init_mems(batch_size=1)
 
         # Enable recording for every step.
@@ -139,24 +138,17 @@ def _run_single(model, config, episode_length, record_path, run_idx, total_runs)
         print(f"Run {run_idx}: starting ({episode_length} steps max)")
 
         for step in range(episode_length):
-            state_arr = np.array(state_seq)
-            ram_arr = np.array(ram_seq)
-
-            action, mems = _sample_action(model, state_arr, ram_arr, mems)
+            action, mems = _sample_action(model, state[None], ram[None], mems)
 
             next_obs, reward, done, _ = env.step(action)
             state, ram = next_obs["image"], next_obs["ram"]
 
-            # Fixed-length sliding window — matches training
-            # (vec_ppo_agent.py:367-370). Appending without popping leaves
-            # the input tensor growing every step, which the model never
-            # saw at training time.
-            state_seq.pop(0)
-            state_seq.append(state)
-            ram_seq.pop(0)
-            ram_seq.append(ram)
-
             if done:
+                # Episode end clears the carried memory, exactly as collection
+                # zeroes the done rows (vec_ppo_agent.py:1286-1289). This run is
+                # one episode, so nothing is carried past the break either way.
+                for layer in range(len(mems)):
+                    mems[layer][0].zero_()
                 print(f"Run {run_idx}: terminated at step {step + 1} (done)")
                 break
         else:

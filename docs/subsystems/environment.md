@@ -92,49 +92,61 @@ division by 255 happens once inside the encoder (`GameBoy.py:112`).
 (`PoliwhiRL/models/PPO/PPOTransformer.py:205-212`) — see
 [models.md](models.md) rather than re-deriving it here.
 
-## RAM vector composition
+## Observation vector
 
-`RAM_FEATURE_KEYS` is the append-only contract; `RAM_OBS_DIM = len(RAM_FEATURE_KEYS)`
-(`gym_env.py:304-305`), with named positions exported as `RAM_FEATURE_INDEX` so
-downstream code never hard-codes offsets (`gym_env.py:311-316`). The vector is
-built from one `ram.get_variables()` read per step (`gym_env.py:1308`) and
-assembled by `_build_ram_vector` (`gym_env.py:389`).
+The `"ram"` observation is a flat float32 vector whose layout is defined once,
+in [`obs_layout.py`](../../PoliwhiRL/environment/obs_layout.py), and filled
+once, by `gym_env._build_ram_vector`. The model splits it by the same named
+sections (`obs_layout.SCALARS`, `CATEGORICAL`, `FLAGS`, `EVENTS`,
+`GRID_CLASS`, `GRID_VISITED`), so nothing downstream hard-codes offsets;
+`RAM_FEATURE_KEYS` / `RAM_FEATURE_INDEX` name every entry. Read the widths
+off `obs_layout.py` (or `ram_dim` in a run's `info.pth`) rather than off
+prose.
 
-Base block (`_BASE_RAM_FEATURE_KEYS`, `gym_env.py:66-186`) then the appended
-egocentric blocks, in this exact order:
-
-| block | keys | count | citation |
-|---|---|---|---|
-| position / identity | `x`, `y`, facing one-hot (`facing_up/down/left/right`), `map_num`, `map_bank`, `room`, `warp_number` | 8 | `gym_env.py:66-79` |
-| party / economy / dex | `party_size`, `party_level`, `party_hp`, `party_exp`, `money`, `pokedex_seen`, `pokedex_owned` | 7 | `gym_env.py:80-86` |
-| raw collision cross | `collision_down/up/left/right` | 4 | `gym_env.py:87-90` |
-| exploration + progress counters | `explored_tile_count`, `maps_visited_this_episode`, `n_pokedex_goals_completed`, `n_level_goals_completed`, `n_flag_goals_completed` | 5 | `gym_env.py:91-101` |
-| battle / badges / player state one-hots | `battle_none/wild/trainer`, `johto_badges_count`, `player_state_walking/battle/cycling/surfing` | 8 | `gym_env.py:102-118` |
-| items / time / audio | `key_items_count`, `game_hour`, `bgm_id` | 3 | `gym_env.py:119-121` |
-| enemy context | `enemy_hp` (log1p), `enemy_hp_ratio` | 2 | `gym_env.py:122-130` |
-| move PP | `player_pp1..4` (normalised `/64`) | 4 | `gym_env.py:131-137` |
-| script / UI state one-hots | `script_active`, 5 `ui_state_*`, 5 `map_handler_*` | 11 | `gym_env.py:138-157` |
-| map-goal rung | `n_map_goals_completed` | 1 | `gym_env.py:158-166` |
-| recent-map history | 6 × `(recent_map_bank_i, recent_map_num_i)`, oldest first, zero-padded | 12 | `gym_env.py:167-185` |
-| **visited mask** | `visited_local_0..24` | `(2·2+1)²` = 25 | `gym_env.py:187-200` (`VISITED_MASK_RADIUS = 2` `:196`) |
-| **frontier direction** | `frontier_dir_x`, `frontier_dir_y`, `frontier_local_saturation` | 3 | `gym_env.py:201-212` |
-| **ROM collision field** | `collision_local_0..24` | `(2·2+1)²` = 25 | `gym_env.py:213-225` (`COLLISION_FIELD_RADIUS = 2` `:221`) |
-| **stagnation clock** | `stagnation_clock`, appended last in the base block | 1 | `gym_env.py:226-237` |
-| derived story flags | `_DERIVED_FLAG_KEYS`, appended after the raw base features | `len(DERIVED_FLAG_TABLE)` | `gym_env.py:238-241`, table `:64` |
+| Section | What it holds |
+|---|---|
+| scalars | facing; party size / level; money (log); Pokédex seen / owned; battle type; badges, key items, Poké Balls; walk / bike / surf; morning / day / night; **battle-only** enemy HP ratio, move PP and battle identity (types, enemy level, own HP), all zero outside battle; script active, text box open; menu cursor / YES-NO / naming; party HP / PP readiness; stagnation clock; last step's frame count; exit sense; the **previous action's outcome** (one-hot) |
+| categorical ids | current map id (`obs_layout.map_id`, 0 = unknown or hidden), music track; looked up in embedding tables by the model |
+| story flags | the curated `DERIVED_FLAG_TABLE` bits (`OBSERVATION_ZEROED_FLAGS` held at 0) |
+| event memory | `EVENT_SLOTS` × (type, map id, x, y, age, detail), newest first — the episode's long-term memory (below) |
+| screen grid | a terrain-class id per step cell over the screen, then a visited-this-episode bit per cell |
 
 Notes that matter when reading a value:
 
-- `script_active` / `ui_state_text_box` / the battle one-hots are binary
-  indicators (one-hot slots in the RAM vector).
-- The visited mask and frontier direction are **per-episode and egocentric** by
-  design; they replaced run-wide global-visit-count features (`gym_env.py:187-195`).
+- **Map-id dropout.** With `map_id_dropout` > 0 that fraction of
+  observations carries map id 0 (hidden) in the current-map field, so the
+  policy has to recognise where it is from the screen rather than key a
+  memorised route on the id. Event-memory slots keep their ids.
+- **No absolute position.** x and y are not observed (they clamped at 32 and
+  invited route memorisation); the screen grid gives position relative to
+  what is around the player, and event slots carry where events happened.
 - `stagnation_clock` is the only feature that de-aliases "just arrived here"
-  (≈0) from "stuck here for hundreds of steps" (≈1) (`gym_env.py:226-235`;
-  helper `Rewards.stagnation_fraction()`, see [rewards.md](rewards.md)).
-- The builder validates its own contract: if the assembled base vector's length
-  is not `len(_BASE_RAM_FEATURE_KEYS)` it raises rather than silently
-  mis-aligning (`gym_env.py:497-500`); absent mask / direction / field inputs are
-  zero-filled at the right width (`gym_env.py:471-493`).
+  (≈0) from "stuck here for hundreds of steps" (≈1); the behaviour policy's
+  stuck temperature also reads it.
+- **Previous outcome** (`last_outcome_*`, `obs_layout.OUTCOME_CLASSES`):
+  moved, bumped (pressed into something already faced), turned, map changed,
+  battle started, script started, other — computed by `EventLog.observe` from
+  consecutive steps. The model's auxiliary head predicts the *next* one (see
+  [models.md](models.md#auxiliary-outcome-head)).
+- Removed 2026-11-01 (observation review): goal counters (always 0 with
+  `goals: []`), x / y, map / room / warp / music / hour fed as `/255`
+  magnitudes, recent-map history, explored-tile and maps-visited counts,
+  `party_hp` / `party_exp` / `enemy_hp`, the UI and map-handler one-hots
+  duplicating `script_active`, the 5×5 visited mask (now the grid's visited
+  layer), and the frontier direction / run-frontier distance (driven by the
+  story-blind run-frontier field the reward already uses).
+
+### Event memory
+
+`event_memory.EventLog` (one per env, reset with the episode) appends an
+event when, between consecutive valid RAM reads (`is_ram_state_valid`):
+the map changes; a curated story flag becomes set (detail = flag index + 1);
+a battle ends (`battle_won` if the enemy's HP reached 0, else
+`battle_ended`); party size or Pokédex-owned rises; key items rise; the reward
+module's whiteout or heal count rises. The episode's start map is the first
+event. Age is `log1p(steps since) / log1p(65536)`. Slots are raw numbers so the
+model re-encodes every slot at update time; see
+[models.md](models.md#two-memories-two-time-scales).
 
 ## Address groups (`RAM.py`)
 
@@ -192,49 +204,55 @@ Every step also writes `game_options_byte` (default 0xD1: instant text,
 battle scene off, battle style SET — no "change POKéMON?" prompt) to `wOptions`, since the agent can reach the OPTION menu.
 The frames the last step took are in the RAM vector as `last_step_frames`.
 
-## Observation groups added 2026-10-28
+## Exit sense
 
-These sit after the run-frontier distance in the RAM vector:
-
-| Group | Contents | Source |
-|---|---|---|
-| `last_step_frames` | log-scaled frames the last step took | `gym_env` |
-| exit sense | path direction and distance to the nearest door or crossable edge into a map not yet entered this episode, from the ROM collision graph; cached until a map is entered or blockers change | `_exit_sense` |
-| menu state | ▶ cursor visible / row / column, YES-NO open, naming keyboard open, from the tilemap | `RAM.get_menu_state` |
-| battle identity | enemy and own active mon types (multi-hot), enemy level, own live HP from `wBattleMon`; zeros outside battle | `RAM.get_battle_identity` |
-
-The collision graph (`rom_collision._edges`, used by the run-frontier field,
-path sense and exit sense) models ledges as the engine does. A ledge cell is
-walkable from every side except its drop side, and standing on it and
-pressing its direction hops two cells.
+Path direction and distance to the nearest door or crossable edge into a map
+not yet entered this episode, from the ROM collision graph; cached until a map
+is entered or blockers change (`_exit_sense`). The collision graph
+(`rom_collision._edges`, used by the run-frontier field and exit sense) models
+ledges as the engine does: a ledge cell is walkable from every side except its
+drop side, and standing on it and pressing its direction hops two cells.
 
 ## Actions
 
-There is no action mask: all 8 actions (`gym_env.ACTIONS`:
-`"", a, b, left, right, up, down, start`) are always available to the policy.
-The no-op `""` is in the default `ignored_buttons`
-(`configs/default_configs/episode_settings.json`), so it waits for the game's
-next input prompt without a press. SELECT was dropped on 2026-10-28 (it was a
-second no-op). A RAM-derived mask was removed
-on 2026-10-28: it read `0xCF07 == 7` as "dialog" and blocked the D-pad, but the
-game uses the same value for YES/NO boxes, the start menu and other selectors,
-so the policy could not move a menu cursor.
+There is no action mask: all 7 actions (`gym_env.ACTIONS`:
+`a, b, left, right, up, down, start`) are always available to the policy.
+SELECT was dropped on 2026-10-28 (it does nothing in Crystal outside item
+registration) and the no-op on 2026-10-31 (under settle stepping every press
+already waits for the game). A RAM-derived mask was removed on 2026-10-28: it
+read `0xCF07 == 7` as "dialog" and blocked the D-pad, but the game uses the
+same value for YES/NO boxes, the start menu and other selectors.
 
-## ROM collision field
+## Screen terrain grid
 
-`RomCollisionField.local_field(memory, env_vars, radius)` returns an egocentric
-`(2R+1)²` row-major list of walkability values in `[0, 1]` (raw collision byte /
-255), centred on the player (`rom_collision.py:72-74`); the observation feeds it
-`COLLISION_FIELD_RADIUS` (`gym_env.py:1331-1336`).
+`RomCollisionField.screen_classes(memory, env_vars, npc_tiles)` returns one
+terrain-class id (`obs_layout.GRID_CLASSES`) per cell over the **visible
+screen**, one cell per player step (9 rows × 10 columns), the player at cell
+(4, 4):
 
-| aspect | behaviour | citation |
-|---|---|---|
-| source of truth | the ROM tileset collision table, located through the WRAM pointer pair — bank `0xD1DF`, address `0xD1E0` (little-endian) | `rom_collision.py:14`, `:39`, bank-relative offset arithmetic `:70` |
-| per-cell decode | `slot = off + bid * 4 + (y % 2) * 2 + (x % 2)`, where `bid` is the block at `(y // 2, x // 2)` | `rom_collision.py:95-101` |
-| scripted overlays | all zeros when `script_active`, mirroring the visited-mask / frontier-direction contract (a stale position has nothing meaningful to report) | `rom_collision.py:76-82` |
-| undecodable map / out-of-range | zero-filled, or `_OFF_MAP_VALUE` for off-map cells | `rom_collision.py:83-88`, `:102-104` |
-| accuracy | validated at **98.5%** agreement with the live engine's collision bytes across a walk; the misses are map-boundary / connection-border tiles | `rom_collision.py:21-24` |
-| semantics | a per-step affordance signal, tileset-invariant and carrying **no history** | `gym_env.py:216-228` |
+| class | collision values |
+|---|---|
+| floor | 0x00 |
+| grass | 0x14, 0x18 (wild encounters) |
+| water | 0x21, 0x24, 0x29, 0x2C, 0x30-0x33, 0x38-0x3B |
+| cut_tree | 0x12, 0x1A |
+| warp | 0x70-0x7F (doors, stairs, cave mouths) |
+| ledge_right / left / up / down | 0xA0 / 0xA1 / 0xA2 / 0xA3, 0xA4, 0xA5 — the hop direction matters: a ledge is one-way |
+| npc | a sprite stands there (overrides terrain) |
+| blocked | everything else, including a map edge with no connection |
+| unknown | the whole grid during a scripted overlay (stale position) or an undecodable map, and single cells on a connected map with another tileset |
+
+Cells past the map's edge are read from the connected map, so route exits look
+like the ground they lead onto. `Rewards.screen_visited` supplies the matching
+visited-this-episode grid. The model embeds both and adds them onto
+`TileGridCNN`'s tile grid after the stem, so the convolutions see walls,
+doors and NPCs at the same positions as their pixels.
+
+| aspect | behaviour |
+|---|---|
+| source of truth | the ROM tileset collision table, located through the WRAM pointer pair — bank `0xD1DF`, address `0xD1E0` (little-endian); per cell `slot = off + bid * 4 + (y % 2) * 2 + (x % 2)` |
+| alignment | checked by overlaying the grid on real frames: player, NPC, door, ledge and tree cells land on their sprites/tiles (SCX/SCY are 0 mod 16 on settled frames) |
+| accuracy | 99.1% agreement between the player's four neighbour cells and what pressing that direction actually does (open_world_v4 snapshots); `tests/test_collision_field.py` re-checks the neighbours against the engine's live collision bytes |
 
 ## Recordings and the trajectory CSV
 
@@ -295,22 +313,6 @@ cause decided at `PoliwhiRL/environment/rewards.py:835-881`).
 
 ## Known gaps
 
-- `RAM_OBS_DIM = 222` — re-verified this session by importing it
-  (`python -c "from PoliwhiRL.environment.gym_env import RAM_OBS_DIM;
-  print(RAM_OBS_DIM)"`): 173 base keys plus 49 derived flags from
-  `_DERIVED_FLAG_TABLE` (`checkpoints.py`), concatenated and counted at
-  `gym_env.py:304-305`. An earlier revision of this bullet said 170 and
-  itemised the base block by hand; the vector has grown since and a
-  hand-listed subgroup count is the first thing to go stale. This is the
-  number stated on [`models.md`](models.md); keep the two pages in step.
-- **The base-key table above is stale in its line citations.** The block ranges
-  were taken against an older `gym_env.py` and the feature list has grown since
-  (pokeball count, party resources, run-frontier distance, `last_step_frames`,
-  exit sense, menu state and battle identity all sit after it — see
-  "Observation groups added 2026-10-28"). Read `_BASE_RAM_FEATURE_KEYS` and its
-  `_POKEBALL_COUNT_KEYS` / `_PARTY_RESOURCE_KEYS` / `_RUN_FRONTIER_KEYS` /
-  `_STEP_FRAMES_KEYS` / `_EXIT_KEYS` / `_MENU_KEYS` / `_BATTLE_ID_KEYS`
-  extensions (`gym_env.py:71-300`) for the current order rather than the table.
 - `_DERIVED_FLAG_TABLE` contents and the provenance of each derived flag were not
   audited; `tests/test_event_flags.py` is cited as the validator
   (`gym_env.py:60-64`). Note flag 26 is transient and must not be used as a goal

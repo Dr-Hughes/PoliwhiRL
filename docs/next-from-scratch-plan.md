@@ -181,7 +181,7 @@ gained an input LayerNorm that shifts every `ram_encoder.net.N` index.
 | `RAMEncoder` gains an input `LayerNorm(222)` and a configurable hidden width — `ram_hidden_dim` 192 (was 128), `ram_input_norm` true. `d_ram` stays 128, so `fuse` is unchanged | `PoliwhiRL/models/PPO/PPOTransformer.py` |
 | Observation resize filter `Image.LANCZOS` → `Image.BOX`, hardcoded and exposed as `OBS_RESIZE_FILTER` / `OBS_RESIZE_FILTER_NAME` | `gym_env.py`, `get_screen_image` |
 | The `vision` config key and the `get_game_area()` tile-ID observation are deleted; the rendered screen is always the observation | `gym_env.py`, all configs |
-| 2,021,193 → **808,181** parameters. `cnn.fc` falls from 1,474,688 (73.0% of the net) to 184,448 (22.8%); the conv body rises from 5,184 (0.26%) to 38,960 (4.8%); the transformer is untouched at 445,696 | measured, pinned by `tests/test_tile_cnn.py` |
+| 2,021,193 → **802,747** parameters (with the screen walkability grid). `cnn.fc` falls from 1,474,688 (73.0% of the net) to 184,448 (23.0%); the conv body rises from 5,184 (0.26%) to 39,152 (4.9%); the transformer is untouched at 445,696 | measured, pinned by `tests/test_tile_cnn.py` |
 
 **Why BOX.** Measured, not assumed: at `scaling_factor` 0.5 a tile is 4×4
 scaled px and 160→80 / 144→72 are exact halvings, so BOX is an exact 2×2 area
@@ -223,9 +223,15 @@ except its `output_base_dir` / `load_checkpoint` (both `open_world_v4/`) and an
 explicit `ram_hidden_dim` / `ram_input_norm`. Every reward, step budget, SIL,
 reverse-curriculum, Go-Explore, LR, KL and grad-clip value is held identical to
 v3, so the encoder and the filter are the only variables. Pre-flight also prints
-the model note (`model: 808,181 params, tile-grid encoder (conv strides
-[4, 1, 1, 1, 2, 1], input (3, 72, 80), 8 actions)`) so a wrong geometry is
+the model note (`model: 802,747 params, tile-grid encoder (conv strides
+[4, 1, 1, 1, 2, 1, 1], input (3, 72, 80), 8 actions)`) so a wrong geometry is
 visible before committing hours to the run.
+
+`configs/stages/open_world_v5.json` is `open_world_v4.json` with `open_world_v5/`
+output dirs. It is the run after the screen walkability grid replaced the
+scalar collision features (see `docs/subsystems/environment.md`), which changed
+the RAM vector (222 → 643) and so cannot resume v4. Compare it to v4 on honest
+coverage per env step; v4 is the same encoder without the grid.
 
 ## How to judge it
 
@@ -262,3 +268,40 @@ New sections in `tools/training_health_report.py` for this run — see
 - `-- Architecture provenance --` — `param_count`, `obs_resize_filter`,
   `ram_hidden_dim`, `ram_input_norm`, `git_rev`, `config_sha256` and the encoder
   identity, so a future triage never has to guess what produced the run.
+
+## open_world_v6: observation, memory and model rebuild (2026-11-01)
+
+`configs/stages/open_world_v6.json` starts from scratch after a review of the
+input data and model shape aimed at one goal: a policy that recognises walls,
+doors, NPCs and battles and links events hundreds or thousands of steps apart,
+rather than one that memorises a route. The observation is now 701 wide and
+the model about 834K parameters; neither can load a v5 checkpoint.
+
+| Change | Where |
+|---|---|
+| Observation cleanup: dead goal counters, `/255` category magnitudes, clamped x / y, duplicate HP / UI features, recent-map history and the run-frontier direction dropped; battle-only features zeroed outside battle; map and music ids embedded | `obs_layout.py`, `gym_env._build_ram_vector` |
+| Terrain grid: one class per step cell — ledges by direction, grass, water, cut trees — plus a visited-this-episode layer, replacing the 5 on/off layers and the 5×5 visited mask | `rom_collision.screen_classes`, `Rewards.screen_visited` |
+| Event memory: the last 64 episode events (map entered, flag set, battle won / ended, mon / key item gained, whiteout, heal) as raw slots the model re-encodes every update | `event_memory.py`, `EventMemoryReader` |
+| Memory block: pre-LayerNorm, recency as an attention-score bias, one parallel call per segment (training minibatch 135 ms → 32 ms on MPS); `mem_len` 256, `sequence_length` 32 | `PPOTransformer.MemoryBlock` |
+| Auxiliary loss: predict the next action's outcome (moved / bumped / turned / map changed / battle / script) | `outcome_head`, `aux_outcome_coef` 0.1 |
+| Map-id dropout 0.25 | `map_id_dropout` |
+| Rollout buffer keeps memory only at segment starts; replay and exact-KL checks on 64 sampled segments | `vec_ppo_storage.py`, `_minibatch.py` |
+| `ppo_max_grad_norm` 0.2 → 0.5 (0.2 clipped every v5 update, which under Adam is uneven minibatch reweighting, not a safety net) | config |
+| No route-specific teaching: the `story_milestones` ladder, LLM-demo SIL and LLM reverse-curriculum rings are off; generic new-map, event-novelty and flag rewards remain, and probes still measure the ladder | config |
+
+```bash
+uv run python -m pytest tests -q
+uv run python tools/preflight.py --config configs/stages/open_world_v6.json
+uv run python main.py --use_config configs/stages/open_world_v6.json
+```
+
+What to watch, beyond the usual honest-coverage trend:
+
+- `rollout_aux_outcome_acc` should climb fast (it passed 70% within three
+  rollouts in a smoke run) and keep improving; a stall says the encoder is not
+  learning affordances.
+- The wall-bump share of walk presses (Party health & navigation section) —
+  v5 rose from 12% to 23%. With the outcome head it should fall.
+- Honest progress through story gates may be slower early without the
+  milestone ladder and LLM demos. That is the trade this run makes; compare per
+  env step on honest episodes against v5.

@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from PoliwhiRL.agents.PPO.vec_ppo_agent import VecPPOAgent
-from PoliwhiRL.environment.gym_env import RAM_OBS_DIM
+from PoliwhiRL.environment.gym_env import ACTIONS, RAM_OBS_DIM
 
 
 class _Model:
@@ -58,9 +58,11 @@ def _agent(files, buffer=(), fraction=0.5, batch=2, competence=None):
     return agent
 
 
-def _demo(path, ram_dim=RAM_OBS_DIM, T=9, target=30):
+def _demo(path, ram_dim=RAM_OBS_DIM, T=9, target=30, action_names=ACTIONS):
+    stamp = {} if action_names is None else {"action_names": np.asarray(action_names)}
     np.savez(
         path,
+        **stamp,
         images=np.zeros((T, 1, 2, 2), np.uint8),
         ram=np.zeros((T, ram_dim), np.float32),
         actions=np.arange(T),
@@ -86,6 +88,10 @@ class TestSilDemos(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             _demo(Path(d) / "a.npz")
             _demo(Path(d) / "old.npz", ram_dim=RAM_OBS_DIM - 1)
+            # Pre-stamp demos and the old 8-action set (no-op at index 0)
+            # would mean different buttons for the same indices.
+            _demo(Path(d) / "unstamped.npz", action_names=None)
+            _demo(Path(d) / "noop.npz", action_names=("",) + tuple(ACTIONS))
             agent = _agent([str(Path(d) / "*.npz")])
         self.assertEqual(len(agent._sil_demos), 2)  # 9 steps -> two full segments
         # reward 8 at t=8, gamma 0.5: return at t=0 is 8 * 0.5**8

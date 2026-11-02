@@ -19,7 +19,7 @@ uv run python -m tools.llm_agent.drive STATE [BUTTON ...] [--to MAP] [--out NAME
 
 - `STATE`: a `.state` path, or a `NAME` saved by an earlier call (states
   live in `--dir`, default `Training Outputs/drive/`).
-- `BUTTON`: `up down left right a b start`, `noop`, and `left*7` = seven
+- `BUTTON`: `up down left right a b start`, and `left*7` = seven
   presses. Quote `'left*7'` in zsh.
 - `--to MAP`: walk the shortest route to that map (the harness's ROM
   collision routes, re-planned every press). It stops when the screen

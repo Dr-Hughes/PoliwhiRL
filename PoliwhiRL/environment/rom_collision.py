@@ -42,6 +42,7 @@ from tools.rom_maps.rom_map_extractor import (  # noqa: E402
     RomMapExtractor,
     rom_offset,
 )
+from PoliwhiRL.environment import obs_layout  # noqa: E402
 
 # WRAM pointer to the active tileset's collision table (engine-maintained).
 W_TILESET_COLLISION_BANK = 0xD1DF
@@ -73,11 +74,46 @@ def _is_warp(value):
     return value is not None and 0x70 <= value <= 0x7F
 
 
-# Written into the local field for a cell an NPC sprite is standing on. Not a
-# real collision value: distinct from walls (0x07) and off-map (0xFF) so the
-# policy can tell "something is standing there" (a blocker that may move or
-# vanish after a story flag, or a trainer) from permanent terrain.
-NPC_OCCUPIED_VALUE = 0xFE
+# Screen-aligned terrain grid (see RomCollisionField.screen_classes): one
+# cell per player step (16px metatile) over the whole visible screen, the
+# player at a fixed cell, one obs_layout.GRID_CLASSES id per cell. The image
+# encoder embeds it onto its tile grid, so walls and pixels share one frame.
+SCREEN_GRID_ROWS, SCREEN_GRID_COLS = obs_layout.GRID_ROWS, obs_layout.GRID_COLS
+SCREEN_GRID_PLAYER_ROW = obs_layout.GRID_PLAYER_ROW
+SCREEN_GRID_PLAYER_COL = obs_layout.GRID_PLAYER_COL
+_CLASS = {name: i for i, name in enumerate(obs_layout.GRID_CLASSES)}
+# Collision values by terrain (pokecrystal constants/collision_constants.asm).
+_GRASS = frozenset({0x14, 0x18})  # COLL_LONG_GRASS, COLL_TALL_GRASS
+_WATER = frozenset({0x21, 0x24, 0x29, 0x2C} | set(range(0x30, 0x34)) | set(range(0x38, 0x3C)))
+_CUT_TREES = frozenset({0x12, 0x1A})
+# Ledges by hop direction; the diagonal down-hops (0xA4/0xA5) read as down.
+_LEDGE_CLASS = {
+    0xA0: _CLASS["ledge_right"],
+    0xA1: _CLASS["ledge_left"],
+    0xA2: _CLASS["ledge_up"],
+    0xA3: _CLASS["ledge_down"],
+    0xA4: _CLASS["ledge_down"],
+    0xA5: _CLASS["ledge_down"],
+}
+
+
+def terrain_class(value):
+    """obs_layout.GRID_CLASSES id of a raw collision value (None = unknown)."""
+    if value is None:
+        return _CLASS["unknown"]
+    if _is_warp(value):
+        return _CLASS["warp"]
+    if value in _LEDGE_CLASS:
+        return _LEDGE_CLASS[value]
+    if value in _GRASS:
+        return _CLASS["grass"]
+    if value in _WALKABLE:
+        return _CLASS["floor"]
+    if value in _WATER:
+        return _CLASS["water"]
+    if value in _CUT_TREES:
+        return _CLASS["cut_tree"]
+    return _CLASS["blocked"]
 
 
 def _wram(memory, addr):
@@ -126,6 +162,20 @@ class RomCollisionField:
                 out = []
             self._map_cache[key] = out
         return out
+
+    def usable_warps(self, memory, group: int, number: int) -> list:
+        """The subset of ``warps`` standing on a warp tile (collision
+        0x70-0x7F: door, stairs, ladder, cave, carpet edge). Some warp
+        events are arrival points only: the 8 in Ruins of Alph Inner Chamber
+        that "lead" to the puzzle chambers are where you land after falling
+        through a chamber floor, sit on plain floor (0x00) and do nothing
+        when stood on (verified live 2026-10-31). Treated as exits they drew
+        the exit compass into dead ends. Uses the collision table loaded in
+        WRAM, so ``group``/``number`` must share the current map's tileset
+        (true for every map the distance field reaches)."""
+        gm = self._decode(group, number)
+        off = self._collision_offset(memory)
+        return [w for w in self.warps(group, number) if _is_warp(self._value(gm, off, w[0], w[1]))]
 
     def _meta(self, group: int, number: int):
         """(GameMap, tileset id, {dir: (map, yoff, xoff)}) for one map; the
@@ -301,41 +351,68 @@ class RomCollisionField:
             return addr
         return bank * 0x4000 + (addr - 0x4000)
 
-    def local_field(self, memory, env_vars, radius: int, npc_tiles=()) -> list[float]:
-        """Egocentric ``(2R+1)^2`` row-major list of collision values in
-        ``[0, 1]`` (raw value / 255), centred on the player.
-
-        Returns all-zeros during scripted overlays or when the map cannot be
-        decoded — mirroring the visited-mask/frontier-direction contract, where
-        a stale player position has nothing meaningful to report.
-        """
-        n = (2 * radius + 1) ** 2
-        if env_vars.get("script_active", False):
-            return [0.0] * n
+    def _cell_value(self, mp, off, tileset, x, y):
+        """Raw collision value at (x, y) in map ``mp``'s coordinates, following
+        one overworld connection when the cell is past the map's edge.
+        ``_OFF_MAP_VALUE`` (blocked) past an edge with no connection; None
+        (unknown) for a corner beyond two edges or a connected map on another
+        tileset, whose collision table is not the one loaded in WRAM."""
+        gm, _ts, conns = self._meta(*mp)
+        w, h = gm.width * 2, gm.height * 2
+        if 0 <= x < w and 0 <= y < h:
+            return self._value(gm, off, x, y)
+        out_x, out_y = not 0 <= x < w, not 0 <= y < h
+        if out_x and out_y:
+            return None
+        name = ("N" if y < 0 else "S") if out_y else ("W" if x < 0 else "E")
+        conn = conns.get(name)
+        if conn is None:
+            return _OFF_MAP_VALUE
+        target, yoff, xoff = conn
         try:
-            group = int(env_vars["map_bank"])
-            number = int(env_vars["map_num"])
-            gm = self._decode(group, number)
+            tgm, tts, _c = self._meta(*target)
         except Exception:
-            return [0.0] * n
+            return None
+        if tts != tileset:
+            return None
+        # Same landing rule as _edges: the first cell past the edge is the
+        # connection's (xoff, yoff) row/column of the target map.
+        if name == "N":
+            tx, ty = x + xoff, yoff + 1 + y
+        elif name == "S":
+            tx, ty = x + xoff, yoff + (y - h)
+        elif name == "W":
+            tx, ty = xoff + 1 + x, y + yoff
+        else:
+            tx, ty = xoff + (x - w), y + yoff
+        return self._value(tgm, off, tx, ty)
 
-        rom = self._ex.rom
+    def screen_classes(self, memory, env_vars, npc_tiles=()) -> list[float]:
+        """Row-major ``SCREEN_GRID_ROWS x SCREEN_GRID_COLS`` terrain-class ids
+        (obs_layout.GRID_CLASSES) over the visible screen, one cell per player
+        step, the player at (SCREEN_GRID_PLAYER_ROW, SCREEN_GRID_PLAYER_COL).
+        An NPC standing on a cell overrides its terrain. All "unknown" during
+        a scripted overlay (the position is stale) or when the map cannot be
+        decoded; single cells on another tileset are "unknown" too."""
+        rows, cols = SCREEN_GRID_ROWS, SCREEN_GRID_COLS
+        out = [float(_CLASS["unknown"])] * (rows * cols)
+        if env_vars.get("script_active", False):
+            return out
+        try:
+            mp = (int(env_vars["map_bank"]), int(env_vars["map_num"]))
+            tileset = self._meta(*mp)[1]
+        except Exception:
+            return out
         off = self._collision_offset(memory)
-        x0, y0 = int(env_vars["X"]), int(env_vars["Y"])
+        x0 = int(env_vars["X"]) - SCREEN_GRID_PLAYER_COL
+        y0 = int(env_vars["Y"]) - SCREEN_GRID_PLAYER_ROW
         occupied = {(int(x), int(y)) for x, y in npc_tiles}
-        blocks = gm.blocks
-        out: list[float] = []
-        for dy in range(-radius, radius + 1):
-            for dx in range(-radius, radius + 1):
-                x, y = x0 + dx, y0 + dy
-                by, bx = y // 2, x // 2
-                if 0 <= by < len(blocks) and 0 <= bx < len(blocks[by]):
-                    bid = blocks[by][bx]
-                    slot = off + bid * 4 + (y % 2) * 2 + (x % 2)
-                    val = rom[slot] if 0 <= slot < len(rom) else _OFF_MAP_VALUE
-                else:
-                    val = _OFF_MAP_VALUE
+        for r in range(rows):
+            for c in range(cols):
+                x, y = x0 + c, y0 + r
                 if (x, y) in occupied:
-                    val = NPC_OCCUPIED_VALUE
-                out.append(val / 255.0)
+                    cls = _CLASS["npc"]
+                else:
+                    cls = terrain_class(self._cell_value(mp, off, tileset, x, y))
+                out[r * cols + c] = float(cls)
         return out

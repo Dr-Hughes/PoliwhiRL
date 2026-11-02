@@ -42,7 +42,7 @@ def get_sdl_action():
                 return action_map.index("start")
             elif event.key.keysym.sym == sdl2.SDLK_q:
                 return -1  # Quit signal
-    return 0  # No relevant key pressed
+    return None  # No relevant key pressed
 
 
 def setup_database(db_path):
@@ -100,14 +100,14 @@ def insert_buffer_to_db(cursor, buffer):
 def run_episode(env, conn, cursor, episode_id, is_manual, config):
     buffer = []
     actions = np.random.choice(
-        [1, 2, 3, 4, 5, 6],
+        [0, 1, 2, 3, 4, 5],
         size=config["episode_length"],
         p=[0.1, 0.1, 0.2, 0.2, 0.2, 0.2],
     )
     for step in tqdm(range(config["episode_length"]), desc=f"Episode {episode_id}"):
         if is_manual:
             action = get_sdl_action()
-            while action == 0:
+            while action is None:
                 action = get_sdl_action()
             if action == -1:
                 print("Quitting...")

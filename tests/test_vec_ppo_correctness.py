@@ -327,9 +327,10 @@ class TestTransformerTailMemory(unittest.TestCase):
         config.update({"mem_len": 4})
         model = PPOModel((1, 8, 8), 9, config)
         model.actor_critic.eval()
-        # A nonzero age embedding exposes the former chunk-relative-age bug.
+        # A nonzero recency bias exposes any segment-relative-age bug.
         with torch.no_grad():
-            model.actor_critic.transformer_blocks[0].age_emb.normal_(std=0.1)
+            for block in model.actor_critic.blocks:
+                block.rel_bias.normal_(std=0.5)
         storage = VecPPOMemory(
             {
                 "device": "cpu",
@@ -408,7 +409,7 @@ class TestTransformerTailMemory(unittest.TestCase):
         model = PPOTransformer(
             input_shape=(1, 8, 8),
             action_size=9,
-            ram_dim=5,
+            ram_dim=RAM_OBS_DIM,
             d_model=16,
             d_ram=8,
             n_heads=2,
@@ -418,14 +419,14 @@ class TestTransformerTailMemory(unittest.TestCase):
         )
         model.eval()
         images = torch.randint(0, 256, (1, 4, 1, 8, 8), dtype=torch.uint8).float()
-        ram = torch.randn(1, 4, 5)
+        ram = torch.randn(1, 4, RAM_OBS_DIM)
         storage = VecPPOMemory(
             {
                 "device": "cpu",
                 "ppo_update_frequency": 3,
                 "sequence_length": 3,
                 "input_shape": (1, 8, 8),
-                "ram_obs_dim": 5,
+                "ram_obs_dim": RAM_OBS_DIM,
             },
             num_envs=1,
         )

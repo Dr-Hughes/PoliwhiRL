@@ -55,7 +55,14 @@ def env_resize_filter():
         return "box"
 
 
-def demo_failures(d, path, ram_obs_dim, expected_filter):
+def env_actions():
+    """The env's action set (gym_env.ACTIONS) as a tuple of button names."""
+    from PoliwhiRL.environment.gym_env import ACTIONS
+
+    return tuple(ACTIONS)
+
+
+def demo_failures(d, path, ram_obs_dim, expected_filter, expected_actions=None):
     """Failure strings for one loaded demo .npz.
 
     ``d`` is an ``np.load()`` handle (anything with ``.files`` and
@@ -96,6 +103,15 @@ def demo_failures(d, path, ram_obs_dim, expected_filter):
                 "so its images are from a different observation pipeline "
                 "(rebuild with tools/llm_agent/demos.py)"
             )
+    # A demo's action indices mean buttons of the action set it was built
+    # under; the no-op left the set on 2026-10-31, shifting every index.
+    expected_actions = tuple(expected_actions or env_actions())
+    names = tuple(str(a) for a in d["action_names"]) if "action_names" in d.files else None
+    if names != expected_actions:
+        fails.append(
+            f"demo {path}: action set {names} != the env's {expected_actions}, so its "
+            "action indices name different buttons (rebuild with tools/llm_agent/demos.py)"
+        )
     return fails
 
 
@@ -118,9 +134,7 @@ def resume_note(load_checkpoint, auto_checkpoint_dir):
     auto = str(auto_checkpoint_dir or "").strip()
     if not auto:
         return f"load_checkpoint empty and no checkpoint dir configured — starts fresh"
-    if (Path(auto) / "info.pth").exists() and (
-        Path(auto) / "actor_critic.pth"
-    ).exists():
+    if (Path(auto) / "info.pth").exists() and (Path(auto) / "actor_critic.pth").exists():
         return (
             f"WARNING: load_checkpoint is empty but {auto} holds info.pth + "
             f"actor_critic.pth, which main.py auto-resumes from — RESUME, not fresh"
@@ -146,7 +160,7 @@ def encoder_identity(strides):
 
 
 def model_note(config, input_shape, action_size, ram_obs_dim):
-    """'model: 808,181 params, tile-grid encoder' for the net this config builds.
+    """'model: 834,409 params, tile-grid encoder' for the net this config builds.
 
     Built on CPU from shapes the env already reported, so the note costs one
     small network and no second emulator. ram_obs_dim is injected the way
@@ -159,9 +173,7 @@ def model_note(config, input_shape, action_size, ram_obs_dim):
 
     build_cfg = dict(config, device="cpu", ram_obs_dim=int(ram_obs_dim))
     net = PPOModel(input_shape, action_size, build_cfg).actor_critic
-    strides = [
-        int(m.stride[0]) for m in net.modules() if isinstance(m, torch.nn.Conv2d)
-    ]
+    strides = [int(m.stride[0]) for m in net.modules() if isinstance(m, torch.nn.Conv2d)]
     params = sum(int(q.numel()) for q in net.parameters())
     return (
         f"model: {params:,} params, {encoder_identity(strides)} "
@@ -189,14 +201,10 @@ def main():
         else:
             notes.append(f"settle stepping armed, cap {env._stepper.cap} frames")
         if obs["ram"].shape[-1] != RAM_OBS_DIM:
-            failures.append(
-                f"env RAM vector {obs['ram'].shape} != RAM_OBS_DIM {RAM_OBS_DIM}"
-            )
+            failures.append(f"env RAM vector {obs['ram'].shape} != RAM_OBS_DIM {RAM_OBS_DIM}")
         for _ in range(50):
             env.step(0)
-        notes.append(
-            f"env steps fine; RAM_OBS_DIM {RAM_OBS_DIM}, image {obs['image'].shape}"
-        )
+        notes.append(f"env steps fine; RAM_OBS_DIM {RAM_OBS_DIM}, image {obs['image'].shape}")
         shapes = (tuple(env.output_shape()), int(env.action_space.n), RAM_OBS_DIM)
     finally:
         env.close()
@@ -209,9 +217,7 @@ def main():
         except Exception as exc:
             notes.append(f"model: not built ({exc.__class__.__name__}: {exc})")
 
-    demos = sorted(
-        {f for pat in config.get("sil_demo_files") or [] for f in glob.glob(pat)}
-    )
+    demos = sorted({f for pat in config.get("sil_demo_files") or [] for f in glob.glob(pat)})
     if config.get("sil_demo_files") and not demos:
         failures.append(f"sil_demo_files matches no files: {config['sil_demo_files']}")
     expected_filter = env_resize_filter()
@@ -227,17 +233,13 @@ def main():
         stamp = f", all stamped {DEMO_STAMP_KEY}={expected_filter!r}" if clean else ""
         notes.append(f"{len(demos)} SIL demo files, {steps} steps{stamp}")
 
-    manifests = sorted(
-        {f for pat in config.get("rc_seed_manifests") or [] for f in glob.glob(pat)}
-    )
+    manifests = sorted({f for pat in config.get("rc_seed_manifests") or [] for f in glob.glob(pat)})
     for m in manifests:
         caps = json.loads(Path(m).read_text())["captures"]
         missing = [c["path"] for c in caps if not os.path.exists(c["path"])]
         if missing:
             failures.append(f"{m}: {len(missing)} ring states missing")
-        notes.append(
-            f"{m}: {len(caps)} ring states, flags {sorted({c['flag'] for c in caps})}"
-        )
+        notes.append(f"{m}: {len(caps)} ring states, flags {sorted({c['flag'] for c in caps})}")
 
     notes.append(resume_note(config.get("load_checkpoint"), config.get("checkpoint")))
 

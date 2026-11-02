@@ -42,6 +42,10 @@ goal definition.
   bedroom → downstairs → outside = 3 maps). The starting map counts as
   the first visit. Completion (for ``terminate_on_goal_complete``) is
   ``unique maps this episode >= threshold``.
+- **trainer** – ``{"type": "trainer", "trainer_class": C}``.  Fires once
+  when a trainer battle against class ``C`` (``wOtherTrainerClass``; 1 =
+  Falkner) starts this episode, won or lost. A battle already running at
+  episode start does not count.
 """
 
 import copy
@@ -71,8 +75,11 @@ class GoalsManager:
         self.flag_goals_completed = 0
         self.map_goals_completed = 0
         self.maps_visited_goals_completed = 0
+        self.trainer_goals_completed = 0
         self._pokedex_progress = {}
         self._flag_progress = {}  # flag_num -> fired (bool)
+        self._trainer_fired = set()  # trainer classes battled this episode
+        self._prev_battle_type = None
         self._map_fired = set()  # indices into self._map_goals that have fired
         self._map_initial = None  # (bank, num) at episode start (post-replay)
         self._maps_seen_this_episode = set()
@@ -99,6 +106,7 @@ class GoalsManager:
         self._flag_goals = []
         self._map_goals = []
         self._maps_visited_goals = []
+        self._trainer_goals = []
 
         for goal in self._goals_raw:
             gtype = goal.get("type")
@@ -136,10 +144,14 @@ class GoalsManager:
                 if "threshold" not in goal:
                     raise ValueError(f"maps_visited goal needs 'threshold': {goal!r}")
                 self._maps_visited_goals.append({"threshold": int(goal["threshold"])})
+            elif gtype == "trainer":
+                if "trainer_class" not in goal:
+                    raise ValueError(f"trainer goal needs 'trainer_class': {goal!r}")
+                self._trainer_goals.append({"trainer_class": int(goal["trainer_class"])})
             else:
                 raise ValueError(
                     "Unknown goal type: "
-                    f"{gtype!r} (supported: pokedex, level, xp, flag, map, maps_visited)"
+                    f"{gtype!r} (supported: pokedex, level, xp, flag, map, maps_visited, trainer)"
                 )
 
     # ------------------------------------------------------------------ #
@@ -238,6 +250,30 @@ class GoalsManager:
                 self.N_goals += 1
                 new_fires += 1
         return new_fires
+
+    def check_trainer_goals(self, battle_type, trainer_class):
+        """Fire a configured trainer goal when a trainer battle (battle_type
+        2) against its class has started this episode. The battle must open
+        after the first observed step, so a snapshot that starts mid-battle
+        does not count. Returns the number of new fires."""
+        prev, self._prev_battle_type = self._prev_battle_type, int(battle_type)
+        if not self._trainer_goals:
+            return 0
+        if prev is None:
+            self._battle_open_at_start = int(battle_type) != 0
+            return 0
+        if int(battle_type) == 0:
+            self._battle_open_at_start = False
+            return 0
+        if int(battle_type) != 2 or getattr(self, "_battle_open_at_start", False):
+            return 0
+        cls = int(trainer_class)
+        if cls in self._trainer_fired or cls not in {g["trainer_class"] for g in self._trainer_goals}:
+            return 0
+        self._trainer_fired.add(cls)
+        self.trainer_goals_completed += 1
+        self.N_goals += 1
+        return 1
 
     def check_map_goals(self, map_bank, map_num):
         """Fire any configured map-reach goal whose target the player has
@@ -427,6 +463,10 @@ class GoalsManager:
         self._map_fired = set()
         self._map_initial = None
         self._maps_seen_this_episode = set()
+        self._trainer_fired = set()
+        self._prev_battle_type = None
+        self._battle_open_at_start = False
+        self.trainer_goals_completed = 0
         self.flag_goals_completed = 0
         self.map_goals_completed = 0
         self.maps_visited_goals_completed = 0
@@ -492,6 +532,9 @@ class GoalsManager:
         # must therefore not start the agent on that stage's target map.
         if len(self._map_fired) < len(self._map_goals):
             return False
+        for g in self._trainer_goals:
+            if g["trainer_class"] not in self._trainer_fired:
+                return False
         # Breadth goals: enough unique maps visited this episode.
         for g in self._maps_visited_goals:
             if len(self._maps_seen_this_episode) < g["threshold"]:
@@ -546,6 +589,10 @@ class GoalsManager:
                 thr = int(goal["threshold"])
                 met = len(self._maps_seen_this_episode) >= thr
                 label = goal.get("label") or f"maps_visited>={thr}"
+            elif gtype == "trainer":
+                cls = int(goal["trainer_class"])
+                met = cls in self._trainer_fired
+                label = goal.get("label") or f"battled trainer class {cls}"
             elif gtype == "level":
                 thr = int(goal["threshold"])
                 met = self.level_goals_completed >= thr

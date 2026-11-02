@@ -67,10 +67,40 @@ def map_rung_key(rung):
     return rung // 256, rung % 256
 
 
+# Trainer-battle milestones ("first battle with trainer class C this
+# episode", e.g. a gym leader, won or lost) share the checkpoint counters
+# under ids below the map rungs and above every event flag (< 2048).
+TRAINER_RUNG_OFFSET = 1 << 19
+
+# Johto gym leaders' trainer classes (pokecrystal trainer_constants;
+# FALKNER verified live, see RAM.other_trainer_class).
+GYM_LEADER_CLASSES = {
+    1: "Falkner",
+    2: "Whitney",
+    3: "Bugsy",
+    4: "Morty",
+    5: "Pryce",
+    6: "Jasmine",
+    7: "Chuck",
+    8: "Clair",
+}
+
+
+def trainer_rung_id(trainer_class):
+    return TRAINER_RUNG_OFFSET + int(trainer_class)
+
+
+def is_trainer_rung(rung):
+    return TRAINER_RUNG_OFFSET <= int(rung) < MAP_RUNG_OFFSET
+
+
 def rung_label(rung):
     if is_map_rung(rung):
         bank, num = map_rung_key(rung)
         return f"m{bank}:{num}"
+    if is_trainer_rung(rung):
+        cls = int(rung) - TRAINER_RUNG_OFFSET
+        return f"t{GYM_LEADER_CLASSES.get(cls, cls)}"
     return str(int(rung))
 
 

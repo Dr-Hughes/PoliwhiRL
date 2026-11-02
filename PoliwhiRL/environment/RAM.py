@@ -114,6 +114,13 @@ class RAMManagement:
 
         # Priority 1 raw features
         self.battle_type = 0xD22D
+        # wOtherTrainerClass: the opponent's trainer class while a trainer
+        # battle runs, 0 otherwise (FALKNER=1 ... CLAIR=8 for the Johto
+        # leaders). Verified live 2026-10-31: 24 (BIRD_KEEPER) for Bird
+        # Keeper Rod and 1 for Falkner in Violet Gym, 0 in the overworld.
+        # 0xD233 (wTrainerClass) is NOT a substitute: it keeps the last
+        # opponent's class after the battle ends.
+        self.other_trainer_class = 0xD22F
         self.johto_badges = 0xD857
         self.player_state = 0xD95D
         self.key_items_count = 0xD8BC
@@ -566,6 +573,7 @@ class RAMManagement:
             "collision_right": self.get_memory_value(self.collision_right),
             "story_flags": story_flags,
             "battle_type": self.get_battle_type(),
+            "other_trainer_class": self.get_memory_value(self.other_trainer_class),
             "player_direction": self.get_player_direction(),
             "johto_badges": self.get_johto_badges(),
             "player_state": self.get_player_state(),

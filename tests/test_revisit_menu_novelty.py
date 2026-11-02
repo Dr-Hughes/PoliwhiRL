@@ -8,9 +8,9 @@ Pinned behaviours:
 - A story-flag flip re-opens coverage: a cell already visited this episode
   then re-pays at ``revisit_novelty_scale`` (discounted), while a
   genuinely-new cell still pays full. Strict ordering new > revisit > 0.
-- The re-open does NOT corrupt the observation history: local_visited_mask /
-  frontier_direction read the true (monotonic) episode history, so a re-opened
-  cell still reads as visited.
+- The re-open does NOT corrupt the observation history: screen_visited reads
+  the true (monotonic) episode history, so a re-opened cell still reads as
+  visited.
 - Menu/UI novelty pays once per distinct (battle_type, ui_byte,
   map_handler_byte) context per epoch, revisit-discounted the same way, and is
   a no-op when the bonus is 0.
@@ -112,9 +112,10 @@ def test_visited_mask_stays_true_across_reopen():
     rw = Rewards(_cfg())
     rw._frontier_novelty_bonus(_vars(5, 5))
     rw._novel_cells_this_episode.clear()  # flag re-open
-    mask = rw.local_visited_mask(_vars(5, 5))
-    # Centre of the egocentric window is the current cell — still "visited".
-    assert mask[len(mask) // 2] == 1.0
+    # A 3x3 window with the player in the middle: the current cell still
+    # reads "visited".
+    mask = rw.screen_visited(_vars(5, 5), 3, 3, 1, 1)
+    assert mask[4] == 1.0
 
 
 def test_menu_novelty_new_repeat_and_revisit():
