@@ -650,6 +650,95 @@ Next run, ranked:
 7. **Decide `reset_lr_scheduler_on_load` semantics** — every resume restarts cosine at 3e-4.
 8. **Copy, don't reference, run snapshot dirs** — rc-pool pruning deletes referenced files in place.
 
+## v7 falkner split (2026-11-02)
+
+Item 1 of the post-v6 list, taken as the whole of the next run and split into
+two. Branch `v7-falkner-split`; operations page
+[`operations/v7-falkner-split.md`](operations/v7-falkner-split.md); design
+authority `Training Outputs/_analysis/v7_falkner_split/plan.md`.
+
+**Rationale.** One budget cannot serve both halves of the v6 evidence. Left to
+run to a fixed length, the pre-Falkner half saturates — the archive fills with
+solved territory and the frontier channel pays for re-sweeps — so the signal
+that actually matters there (does the policy enter and win the gym battle) is
+drowned. And the post-Falkner half cannot be measured from a fresh start at
+all, because reaching it organically is the expensive part: v6 read 0.0 on all
+eleven post-Falkner probe goals at rollouts 800, 1600 and 2400, while its
+gym-area rungs 65/66 had fired in 227/216 episodes. Stopping run 1 *before*
+saturation and handing its full training state to run 2 buys an isolated
+measurement of the segment v6 never trained, at a fraction of the wall time a
+single long run would spend re-solving route 1-to-Violet.
+
+| Run | Config | Measures |
+|---|---|---|
+| 1 `pre_falkner_v7` | `configs/stages/pre_falkner_v7.json` | whether a priced battle-start rung (trainer class 1, reward 5) converts gym-area competence into entered-and-won battles. Measured by the goal-stop series `goal_stop_total_entries` / `goal_stop_total_wins` / `goal_stop_recent_wins` and `stop_reason` in `info.pth` |
+| 2 `post_falkner_v7` | `configs/stages/post_falkner_v7.json` | whether the post-Falkner segment trains at all once reverse-curriculum seeding can reach it (flag 45 handover manifest, `rc_stats[45]`), and where it stalls. Measured by the continuation probe's eleven goals at frequency 800 from `post_falkner.state` |
+
+Run 2 strict-loads run 1's checkpoint — weights, optimizer, `episode_data`,
+visit archive and pools — and continues `total_rollouts`, so the rollout axis
+stays comparable across the pair. At steady state roughly **74% of its episodes
+are RC-seeded** (`reverse_curriculum_seed_fraction` 1.0 x
+`goexplore_seed_fraction` 0.85, over the 0.875 of episodes the 0.125 probe
+fraction leaves eligible), which makes the standing honest-vs-seeded rule more
+load-bearing here than elsewhere: judge the honest bucket only.
+
+**Status: both configs smoke-verified, neither run launched.** A 20-rollout pre
+smoke and a twice-repeated 200-rollout post smoke (against the v6 checkpoint as a
+stand-in for run 1's) passed every deterministic acceptance — monitor series keys
+in both artefacts, strict load at `param_count 835431`, manifest ingested into the
+restored pool, flag 45 held in `rc_targets`, continuation probes firing, source
+run directory sha256-restored. Numbers in
+[operations/v7-falkner-split.md](operations/v7-falkner-split.md).
+
+The post smokes also forced the seeding-knob retune above and closed plan risk
+R6. `rc_stats[45]` never appeared in the three 100-200-rollout smokes; the
+400-rollout post4 confirmation recorded `{episodes: 2, successes: 0}`. The
+reason is a **startup transient**, not a broken mechanism: at load all 16 envs
+reset honest, seeding is decided only at episode dones, and `set_state_path`
+takes effect one reset later, so a 100-200-rollout window records 0-1
+rc-seeded episodes. The
+production consequence to expect from run 2 — and to *not* diagnose as a defect —
+is that its first ~100-200 rollouts (~5-10% of the 2000 budget) are honest
+wave-1/wave-2 re-walks of mastered pre-Falkner territory out of New Bark, with
+the fast seeded regime starting somewhere around rollout 150-250.
+
+**Decision gates.**
+
+1. *Pre-run goal-stop evidence → launch run 2.* Run 2 cannot start until run 1
+   has written a checkpoint. Read `stop_reason` first: `"goal_stop"` means the
+   criterion (20 entries, 8 wins in the last 10 entered, 5 entries in the last
+   100 honest episodes with that window full) was met and the handover is the
+   intended one. `"completed"` means the 4000-rollout cap hit first, and the
+   three `goal_stop_*` series say which leg failed — reach floor (entries too
+   few) or win rate (entries plentiful, recent wins below 8). Launching run 2 on
+   a capped run 1 is still defensible, but it changes what run 2's continuation
+   probe means: a 0.0 on "Got Togepi Egg" would then be uninterpretable, because
+   the handed-over policy was never shown to beat Falkner reliably.
+2. *Run 2 continuation-probe ladder + `rc_stats[45]` → design the next segment
+   the same way.* The eleven continuation goals are ordered, so the first goal
+   stuck at 0.0 names the next segment's bottleneck and its handover state. The
+   recipe v7 establishes is then reusable for Bugsy/Azalea: pick the earliest
+   recordable durable flag past the boundary, capture a state on it, ship it as an
+   `rc_seed_manifests` companion JSON, and price the segment with an ordered probe
+   ladder from that state. `rc_stats[45]`'s `successes` fraction is the gate's
+   other half — it says whether the handover state is being converted rather than
+   merely reachable. The follow-ups v7 explicitly does **not** take — raising the
+   battle-start reward above 5, targeted seeding of pre-battle states into run 1,
+   and seeding wave 1 at load to remove the startup transient — are the options if
+   gate 1 fails on reach or gate 2 stalls; the choice between them belongs to the
+   next plan, not to this one.
+
+Item 2 of the post-v6 list (`ppo_target_kl` 0.03) is *held*, not adopted: both
+v7 configs ship 0.02 to keep the pair differing from v6 only in the ways the
+operations page describes. Note that the v6 A/B evidence for 0.03 no longer
+transfers as stated — commit `7ddea03` replaced the per-epoch approx-KL-mean break
+with an exact categorical KL on a 64-segment subsample plus hard-KL rollback, so
+"full-epoch completion" is a different quantity now. Re-measured at 0.02 under the
+new mechanism, the KL distribution hugs the target (p90 ~0.028) and 53-64% of
+rollouts cut at epoch 2 or 3, which makes 0.03 defensible on its own terms; the
+change is still a one-line edit per config before launch, and still an owner
+decision.
+
 ## Explicitly closed / superseded
 
 Things the folded-in files proposed which this branch has since implemented,

@@ -46,6 +46,7 @@ from PoliwhiRL.replay import VecPPOMemory
 from PoliwhiRL.models.PPO import PPOModel
 from PoliwhiRL.utils import plot_metrics, RewardScaler
 from PoliwhiRL.agents.PPO._minibatch import run_ppo_epochs
+from PoliwhiRL.agents.PPO.goal_stop_monitor import GoalStopMonitor
 
 # Maps a threshold-checkpoint "metric" name (config-facing) to the
 # per-episode milestone_state key that reports its episode max (see
@@ -317,6 +318,10 @@ class VecPPOAgent:
         self.rc_level = {}
         self.rc_outcomes = {}
         self.rc_stats = {}
+        # Flags taken from rc_seed_manifests (fresh or resumed). The
+        # honest-rate selection can never produce them (zero honest fires),
+        # so _update_competence force-registers them as RC targets.
+        self._rc_manifest_flags = set()
         self.env_rc_job = None
         self.env_rc_job_pending = None
 
@@ -662,6 +667,11 @@ class VecPPOAgent:
             # None, parallel to episode_rewards from this field's introduction.
             "episode_rc_job": [],
             "episode_milestone_fire_steps": [],
+            # Goal-stop monitor series (D6) — per-episode snapshots of the
+            # honest entry/win counters; NaN when the monitor is disabled.
+            "goal_stop_total_entries": [],
+            "goal_stop_total_wins": [],
+            "goal_stop_recent_wins": [],
             "episode_npc_talks": [],
             "episode_step_frames": [],
             "episode_capped_steps": [],
@@ -709,6 +719,19 @@ class VecPPOAgent:
         self._early_stopped = False
         # Rolling window of recent goal_success flags for best/ selection.
         self._goal_success_window = deque(maxlen=int(self.config.get("best_success_window", 100)))
+        # Goal-stop monitor (v7 plan D1): stops the run once the HONEST
+        # policy reliably wins the stage's trainer fight. Disabled unless
+        # goal_stop_enabled; its snapshot() series are then NaN.
+        self._goal_stop_monitor = GoalStopMonitor(
+            enabled=bool(self.config.get("goal_stop_enabled", False)),
+            win_flags=tuple(self.config.get("goal_stop_flags") or ()),
+            enter_rungs=tuple(self.config.get("goal_stop_enter_milestones") or ()),
+            window=int(self.config.get("goal_stop_window", 10)),
+            min_wins=int(self.config.get("goal_stop_min_wins", 8)),
+            min_total=int(self.config.get("goal_stop_min_total", 20)),
+            reach_window=int(self.config.get("goal_stop_reach_window", 100)),
+            reach_min=int(self.config.get("goal_stop_reach_min", 5)),
+        )
         self._discovery_keys_seen = set()
 
     def _real_episode_budget(self):
@@ -775,6 +798,23 @@ class VecPPOAgent:
             return True
         return False
 
+    def _check_goal_stopping(self):
+        """Check the goal-stop monitor (D1 criterion lives in
+        GoalStopMonitor): sustained honest trainer-battle wins end the run
+        before it saturates the objective. Mirrors _check_early_stopping:
+        config gate, latch, print on first trip."""
+        if not self.config.get("goal_stop_enabled", False):
+            return False
+        if self._goal_stop_monitor.stopped:
+            return True
+        if self._goal_stop_monitor.should_stop():
+            print(
+                f"[goal-stop] stopping at rollout {self.total_rollouts}: "
+                f"{self._goal_stop_monitor.reason_counts()}"
+            )
+            return True
+        return False
+
     # ---------- training loop ----------
 
     def train_agent(self):
@@ -790,8 +830,11 @@ class VecPPOAgent:
             if not self._loaded_checkpoint and os.path.isdir(snap_dir):
                 shutil.rmtree(snap_dir, ignore_errors=True)
             os.makedirs(snap_dir, exist_ok=True)
-            if not self._loaded_checkpoint:
-                self._seed_rc_pool(self.config.get("rc_seed_manifests") or [], snap_dir)
+            # Fresh and resumed runs both seed: every --add_rollouts
+            # continuation re-runs this, and _seed_rc_pool SKIPs the (flag,
+            # rank) pairs the restored pool already holds, so re-running is
+            # idempotent (no duplicate trajectory, no eviction, no deletion).
+            self._seed_rc_pool(self.config.get("rc_seed_manifests") or [], snap_dir)
             if self._loaded_checkpoint and (
                 not self.frontier_pool or self._frontier_restore_missing
             ):
@@ -995,6 +1038,9 @@ class VecPPOAgent:
                 self.save_model(self.config["checkpoint"], vec_env=vec_env)
 
             if self._check_early_stopping():
+                break
+
+            if self._check_goal_stopping():
                 break
 
         if self.config.get("save_checkpoint", True) and self.config.get("checkpoint") is not None:
@@ -1253,6 +1299,27 @@ class VecPPOAgent:
                     self.episode_data.setdefault("episode_rc_job", []).append(rc_job)
                     self.episode_data.setdefault("episode_milestone_fire_steps", []).append(
                         [list(e) for e in info.get("milestone_fire_steps") or []]
+                    )
+                    # Goal-stop monitor (D1): fold this episode's trainer-
+                    # battle entry (milestone rung) and win (flag) into the
+                    # stop windows. record() itself ignores seeded episodes
+                    # (snapshot starts inflate them) and disabled monitors.
+                    _gs_mon = self._goal_stop_monitor
+                    _gs_entered = any(
+                        int(m[0]) in _gs_mon.enter_rungs
+                        for m in info.get("milestone_fire_steps") or []
+                    )
+                    _gs_won = any(int(f) in _gs_mon.win_flags for f in fired_flags)
+                    _gs_mon.record(_gs_entered, _gs_won, not running_seeded)
+                    _gs_snap = _gs_mon.snapshot()
+                    self.episode_data.setdefault("goal_stop_total_entries", []).append(
+                        _gs_snap["goal_stop_total_entries"]
+                    )
+                    self.episode_data.setdefault("goal_stop_total_wins", []).append(
+                        _gs_snap["goal_stop_total_wins"]
+                    )
+                    self.episode_data.setdefault("goal_stop_recent_wins", []).append(
+                        _gs_snap["goal_stop_recent_wins"]
                     )
                     self.episode_data.setdefault("episode_npc_talks", []).append(
                         int(event_counts.get("npc_talks", 0))
@@ -1565,6 +1632,16 @@ class VecPPOAgent:
                 self.rc_level.setdefault(flag, 1)
             self.rc_frontier_targets = frontier[:n_frontier]
         self.rc_targets = targets
+        # Manifest flags are merged in AFTER the honest-rate selection and
+        # OUTSIDE its guard: with zero honest fires neither `weak` nor the
+        # empty-window path above can ever produce them, and a handover flag
+        # must stay targetable regardless. They may exceed rc_max_targets;
+        # setdefault keeps a rank promotion earned by seeded success.
+        if self.rc_enabled:
+            for flag in sorted(getattr(self, "_rc_manifest_flags", ()) or ()):
+                if flag not in self.rc_targets:
+                    self.rc_targets.append(flag)
+                    self.rc_level.setdefault(flag, 1)
         # Map rungs never enter `rates` (weak-rung selection is flags-only);
         # the table the workers price rewards from carries the current map
         # targets' honest entry rates as well.
@@ -1579,7 +1656,7 @@ class VecPPOAgent:
         changed = self.visit_archive.set_checkpoint_competence(
             {**rates, **self.map_rung_competence}
         )
-        changed = self.visit_archive.set_rc_targets(targets) or changed
+        changed = self.visit_archive.set_rc_targets(self.rc_targets) or changed
         if getattr(self, "rc_pool", None):
             self._prune_rc_pool_origins()
         if changed:
@@ -1785,13 +1862,37 @@ class VecPPOAgent:
                 print(f"[ReverseCurriculum] skip seed manifest {path}: {exc}")
                 continue
             for cap in records:
-                if is_map_rung(int(cap["flag"])) or not os.path.exists(cap["path"]):
+                flag = int(cap["flag"])
+                if is_map_rung(flag):
+                    continue
+                rank = int(cap["rc_rank"])
+                # SKIP dedup: a resumed run re-seeds over the restored pool,
+                # while _ingest_rc_captures appends unconditionally and its
+                # eviction deletes files. A (flag, rank) the pool already
+                # holds is kept as-is: no copy, no ingest, no deletion. The
+                # flag is still registered, and registration must NOT depend
+                # on source-file existence: a continuation whose source state
+                # was deleted keeps the handover target alive through the
+                # restored pool's own copy.
+                if any(rank in traj["caps"] for traj in self.rc_pool.get(flag, ())):
+                    print(
+                        f"[ReverseCurriculum] manifest capture flag={flag} rank={rank} "
+                        "already in pool; SKIPPED (existing entry kept)"
+                    )
+                    self._rc_manifest_flags.add(flag)
+                    continue
+                if not os.path.exists(cap["path"]):
+                    print(
+                        f"[ReverseCurriculum] manifest capture flag {flag} rank {rank}: "
+                        f"source path missing ({cap['path']}) -- skipped"
+                    )
                     continue
                 dst = os.path.join(snap_dir, "seed_" + os.path.basename(cap["path"]))
                 shutil.copyfile(cap["path"], dst)
                 caps.append(dict(cap, path=dst))
             if caps:
                 self._ingest_rc_captures(caps)
+                self._rc_manifest_flags.update(int(c["flag"]) for c in caps)
                 caps = []
         seeded = {f: len(p) for f, p in self.rc_pool.items()}
         if seeded:
@@ -3055,6 +3156,9 @@ class VecPPOAgent:
             lrs=self.episode_data.get("rollout_lr", None),
             goal_fire_steps=self.episode_data.get("episode_goal_fire_steps", None),
             flag_fire_steps=self.episode_data.get("episode_flag_fire_steps", None),
+            goal_stop_total_entries=self.episode_data.get("goal_stop_total_entries", None),
+            goal_stop_total_wins=self.episode_data.get("goal_stop_total_wins", None),
+            goal_stop_recent_wins=self.episode_data.get("goal_stop_recent_wins", None),
             probe_rollout_idx=self.episode_data.get("probe_rollout_idx", None),
             probe_goal_rates=self.episode_data.get("probe_goal_rates", None),
             long_probe_rollout_idx=self.episode_data.get("long_probe_rollout_idx", None),
@@ -3274,6 +3378,11 @@ class VecPPOAgent:
             "reward_scaler": self.reward_scaler.state_dict(),
             "run_config": run_config,
             "early_stopped": getattr(self, "_early_stopped", False),
+            "stop_reason": (
+                "goal_stop"
+                if getattr(getattr(self, "_goal_stop_monitor", None), "stopped", False)
+                else "completed"
+            ),
             "success_rate": success_sr,
             # Canonical visit archive — persists the depleting novelty
             # landscape across restarts AND curriculum stages (the next
@@ -3310,6 +3419,15 @@ class VecPPOAgent:
                     [list(k) if isinstance(k, tuple) else k, list(v)]
                     for k, v in self._frontier_yield.items()
                 ],
+                # Goal-stop criterion state. Behaviour note: a run that
+                # goal-stopped re-stops immediately if continued with
+                # --add_rollouts (criterion state restored); to train past a
+                # goal-stop, override goal_stop_enabled false.
+                "goal_stop": (
+                    self._goal_stop_monitor.get_state()
+                    if getattr(self, "_goal_stop_monitor", None) is not None
+                    else None
+                ),
             },
         }
         torch.save(info, f"{path}/info.pth")
@@ -3402,6 +3520,13 @@ class VecPPOAgent:
         self.rc_level.update({int(f): int(v) for f, v in (state.get("rc_level") or {}).items()})
         self.rc_stats.update({int(f): dict(v) for f, v in (state.get("rc_stats") or {}).items()})
         self.rc_targets = [int(f) for f in state.get("rc_targets") or []]
+        goal_stop_state = state.get("goal_stop")
+        monitor = getattr(self, "_goal_stop_monitor", None)
+        if goal_stop_state and monitor is not None:
+            # Restored criterion state: a run that goal-stopped re-stops
+            # immediately under --add_rollouts; to train past a goal-stop,
+            # override goal_stop_enabled false.
+            monitor.set_state(goal_stop_state)
         self.rc_frontier_targets = [int(f) for f in state.get("rc_frontier_targets") or []]
         for maps in state.get("honest_map_history") or []:
             self._honest_map_history.append(set(int(m) for m in maps))
@@ -3688,6 +3813,9 @@ class VecPPOAgent:
                     "curriculum_log": [],
                     "episode_rc_job": [],
                     "episode_milestone_fire_steps": [],
+                    "goal_stop_total_entries": [],
+                    "goal_stop_total_wins": [],
+                    "goal_stop_recent_wins": [],
                     "episode_npc_talks": [],
                     "episode_step_frames": [],
                     "episode_capped_steps": [],

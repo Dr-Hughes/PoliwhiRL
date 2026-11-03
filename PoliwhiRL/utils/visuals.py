@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import csv
 import json
+import math
 import numpy as np
 import os
 import matplotlib.pyplot as plt
@@ -162,6 +163,9 @@ def plot_metrics(
     pokedex_seen=None,
     pokedex_owned=None,
     event_counts=None,
+    goal_stop_total_entries=None,
+    goal_stop_total_wins=None,
+    goal_stop_recent_wins=None,
 ):
     """Render training-metric plots and a JSON summary dump.
 
@@ -244,6 +248,9 @@ def plot_metrics(
         pokedex_seen=pokedex_seen,
         pokedex_owned=pokedex_owned,
         event_counts=event_counts,
+        goal_stop_total_entries=goal_stop_total_entries,
+        goal_stop_total_wins=goal_stop_total_wins,
+        goal_stop_recent_wins=goal_stop_recent_wins,
         **shared,
     )
 
@@ -338,6 +345,17 @@ def plot_metrics(
                 pokedex_owned=(pokedex_owned[ep_off:] if pokedex_owned is not None else None),
                 event_counts=(
                     {k: v[ep_off:] for k, v in event_counts.items()} if event_counts else None
+                ),
+                goal_stop_total_entries=(
+                    goal_stop_total_entries[ep_off:]
+                    if goal_stop_total_entries is not None
+                    else None
+                ),
+                goal_stop_total_wins=(
+                    goal_stop_total_wins[ep_off:] if goal_stop_total_wins is not None else None
+                ),
+                goal_stop_recent_wins=(
+                    goal_stop_recent_wins[ep_off:] if goal_stop_recent_wins is not None else None
                 ),
                 **shared,
             )
@@ -703,6 +721,9 @@ def _render_metrics(
     pokedex_seen=None,
     pokedex_owned=None,
     event_counts=None,
+    goal_stop_total_entries=None,
+    goal_stop_total_wins=None,
+    goal_stop_recent_wins=None,
 ):
     from PoliwhiRL.environment.gym_env import ACTIONS
 
@@ -1018,7 +1039,27 @@ def _render_metrics(
         ax[19].legend(loc="best", fontsize=8)
     else:
         ax[19].axis("off")
-    ax[20].axis("off")
+    # Goal-stop monitor series (see GoalStopMonitor): cumulative honest
+    # trainer-battle entries/wins plus wins inside the sliding entered-
+    # battle window. All NaN when the monitor is disabled ("NaN =
+    # unmeasured") — matplotlib renders NaN as gaps, so the panel is then
+    # visibly empty rather than misleading.
+    gs_panels = (
+        (goal_stop_total_entries, "total honest entries", "C0"),
+        (goal_stop_total_wins, "total honest wins", "C2"),
+        (goal_stop_recent_wins, "wins in entered-window", "C3"),
+    )
+    if any(s is not None and len(s) > 0 for s, _lbl, _c in gs_panels):
+        for gs_series, gs_label, gs_color in gs_panels:
+            if gs_series is not None and len(gs_series) > 0:
+                ax[20].plot(np.asarray(gs_series, dtype=float), color=gs_color, label=gs_label)
+        ax[20].set_title(f"{prefix}Goal-Stop Monitor (honest episodes)")
+        ax[20].set_xlabel("Completed Episode")
+        ax[20].set_ylabel("Count")
+        ax[20].grid(True, alpha=0.3)
+        ax[20].legend(loc="best", fontsize=8)
+    else:
+        ax[20].axis("off")
 
     fig.tight_layout()
 
@@ -1262,6 +1303,24 @@ def _render_metrics(
         "flag_fire_steps": (
             [[[int(flag), int(step)] for flag, step in (fires or [])] for fires in flag_fire_steps]
             if flag_fire_steps is not None
+            else []
+        ),
+        # NaN (monitor disabled = "unmeasured") must not reach the JSON as a
+        # non-standard NaN token: the payload carries null instead. The plot
+        # path above keeps NaN untouched (matplotlib renders it as a gap).
+        "goal_stop_total_entries": (
+            [None if not math.isfinite(float(v)) else float(v) for v in goal_stop_total_entries]
+            if goal_stop_total_entries is not None
+            else []
+        ),
+        "goal_stop_total_wins": (
+            [None if not math.isfinite(float(v)) else float(v) for v in goal_stop_total_wins]
+            if goal_stop_total_wins is not None
+            else []
+        ),
+        "goal_stop_recent_wins": (
+            [None if not math.isfinite(float(v)) else float(v) for v in goal_stop_recent_wins]
+            if goal_stop_recent_wins is not None
             else []
         ),
         "probe_rollout_idx": (

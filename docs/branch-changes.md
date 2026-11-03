@@ -435,3 +435,164 @@ delegates to `actor_critic.init_mems`, and the recording wrapper IS
 fails both tests); **2 noted** (a pre-existing `_sample_action`
 policy-post-processing divergence between `debug_evaluator` and the rollout
 path; a stale docstring that belongs to owner WIP and is out of scope here).
+
+---
+
+## v7 falkner split (2026-11-02)
+
+The two-run v7 pair: `pre_falkner_v7` trains a fresh model up to a sustained
+Falkner win rate and stops itself before saturating, `post_falkner_v7`
+strict-loads that checkpoint and works only the post-Falkner segment. Rationale
+and operating instructions:
+[operations/v7-falkner-split.md](operations/v7-falkner-split.md); design
+authority `Training Outputs/_analysis/v7_falkner_split/plan.md` (gitignored).
+
+**Prerequisite.** Branch `v7-falkner-split` was cut at `0da8af2` (the v6 audit
+commit) with the owner's 59-entry WIP uncommitted in the tree. That WIP was
+committed first as `7ddea03` — *"trainer-battle milestone chain, event-memory
+observation, fire-step observability"* — and v7 builds on it: the trainer-class
+milestone chain it landed (`trainer_rung_id`, milestone fire plumbing,
+`episode_milestone_fire_steps`) is what makes a priced battle-start rung
+observable at all, so the goal-stop monitor's ENTERED signal depends on it. The
+v7 work itself is this branch's v7 commit.
+
+| File | Status | Change |
+|---|---|---|
+| `PoliwhiRL/agents/PPO/goal_stop_monitor.py` | **added** | new 127-line module: `GoalStopMonitor` with `record(entered, won, honest)`, `should_stop()`, `reason_counts()`, `snapshot()`; pure window logic, no emulator, thresholds as constructor args with the D1 defaults |
+| `PoliwhiRL/agents/PPO/vec_ppo_agent.py` | modified | two independent changes — the goal-stop hooks and the `rc_seed_manifests` resume support (below) |
+| `PoliwhiRL/utils/visuals.py` | modified | `_render_metrics` takes and plots the three `goal_stop_*` series, threaded from `_plot_metrics` |
+| `configs/stages/pre_falkner_v7.json` | **added** | run 1: fresh model, v6 geometry, `num_rollouts` 4000, self-referential `load_checkpoint`, empty `goals`, goal-stop keys at `:52-59`, battle-start milestone at `:78-80`, continuation probe disabled |
+| `configs/stages/post_falkner_v7.json` | **added** | run 2: `load_checkpoint` `./Training Outputs/pre_falkner_v7/Checkpoints` (`:5`), `num_rollouts` 2000, `rc_seed_manifests` (`:109`), seeding knobs `reverse_curriculum_seed_fraction` 1.0 (`:123`) / `goexplore_seed_fraction` 0.85 (`:145`) / `goexplore_probe_fraction` 0.125 (`:144`) — retuned from the smokes, see below — continuation probe enabled from `post_falkner.state` at frequency 800, no goal-stop keys |
+| `emu_files/manifests/post_falkner_rc.json` | **added** | the flag-45 handover manifest: `{"captures": [{"flag": 45, "rc_rank": 1, "path": "emu_files/states/post_falkner.state"}]}` |
+| `tests/test_goal_stop_monitor.py` | **added** | fast, no emulator; 13 tests putting the D1 criterion through executable cases (window sliding, reach floor, seeded exclusion, latch idempotence, disabled-monitor NaNs) plus monitor state-persistence round-trips and source-level wiring drift guards. Fast suite **522 passing = 509 prior + 13 new** — the recorded 33-file invocation plus `test_model_debug_mem_discipline.py` and this file; `test_rc_seed_manifests.py` (10 tests) and `test_v7_configs.py` (15 tests) run separately |
+| `tests/test_rc_seed_manifests.py` | **added** | fast, no PyBoy; 8 tests over fresh ingestion, resumed merge, SKIP dedup, continuation idempotence and force-registration |
+| `tests/test_v7_configs.py` | **added** | fast, no training; 15 tests merging pre/post/v6 through the real `main.py` loaders in-process and asserting the config contract plus geometry equality (one assertion updated for the seeding-knob retune below) |
+
+### Goal-stop monitor (run 1)
+
+Criterion D1, over **honest** episodes only. Per episode, ENTERED = trainer
+rung 524289 fired, WON = flag 1213 fired. Stop at the first rollout where all
+three legs hold: total entered >= 20; wins >= 8 of the last 10 entered; entered
+>= 5 of the last 100 honest episodes **and that 100-episode window is full**, so
+the monitor cannot latch before 100 honest episodes have been recorded
+(`goal_stop_monitor.py:91`). Each leg covers one failure mode — lucky streaks,
+low win rate, and qualifying by ceasing to enter. The latch is idempotent, freezes
+`reason_counts()` at latch time, and breaks at the loop tail beside
+`_check_early_stopping` (`vec_ppo_agent.py:764`, called at `:1040`) as
+`_check_goal_stopping` (`:801`, called at `:1043`), so the post-loop final save
+still runs. The announcing print is `[goal-stop] stopping at rollout N: {...}`.
+
+**New persisted keys.** `stop_reason` in `info.pth` (`"goal_stop"` when the
+monitor latched, `"completed"` when the budget ran out) — a new key with zero
+prior matches repo-wide. Three new `episode_data` series,
+`goal_stop_total_entries`, `goal_stop_total_wins`, `goal_stop_recent_wins`,
+declared in **both** `episode_data` init dicts so the resume allowlist does not
+drop them, appended once per episode, NaN when the monitor is disabled
+("NaN = unmeasured"), and threaded through `_plot_metrics` (`:3151-3153`) into
+`Results/metrics/training_metrics.json` by `visuals.py::_render_metrics`
+(`:1047-1049` plot, `:1307-1316` JSON keys). The record site is
+`_collect_rollout` at `:1303-1323` — `_commit_episode` has no milestone fires,
+so it could not host it.
+
+### `rc_seed_manifests` on resumed runs (run 2)
+
+Manifests were previously ignored on any resumed run, and run 2 is by
+construction a resumed run. Three changes, all in `vec_ppo_agent.py`:
+
+- **Guard drop.** The `if not self._loaded_checkpoint:` gate around
+  `_seed_rc_pool` is removed, so the call at `:837` runs on both the fresh and
+  the resumed path, reusing the `snap_dir` local. Seeding from
+  `_restore_curriculum_state` was not an option: `snap_dir` is a `train_agent`
+  local that does not exist when the restore runs. Fresh-run behaviour is
+  byte-identical — same line, guard removed.
+- **SKIP dedup on (flag, rc_rank).** Every `--add_rollouts` continuation now
+  re-runs ingestion, `_ingest_rc_captures` appends unconditionally and its
+  eviction deletes files, so re-seeding the same capture would duplicate a
+  trajectory and could delete the pool's own snapshot. Entries whose
+  (flag, rc_rank) the restored pool already holds are skipped with a printed
+  note (`:1878`) and the existing entry kept: no copy, no ingest, no deletion.
+  This is what makes manifest re-ingestion idempotent.
+- **Force-registration into `rc_targets`.** Targets are selected from honest
+  fire rates with `0.0 < rate < target_rate`, so a flag that has never honestly
+  fired can never be selected — which is exactly the state of flag 45 at
+  rollout 0 of run 2. Manifest flags are tracked in `self._rc_manifest_flags`
+  (`:324`) and merged in after the honest-rate selection and outside its guard
+  (`:1640-1644`), at level 1 and allowed beyond `reverse_curriculum_max_targets`;
+  the merged list is what is pushed to the visit archive (`:1659`). `setdefault`
+  on the level keeps a promotion earned by later seeded success.
+
+### Seeding knobs retuned from the smokes
+
+Three values in `post_falkner_v7.json` moved after the post-run smokes measured
+how the seeding actually behaves. Full reasoning and the measured numbers:
+[operations/v7-falkner-split.md](operations/v7-falkner-split.md), section
+"Seeding in run 2".
+
+| Key | Was | Now | Why |
+|---|---|---|---|
+| `reverse_curriculum_seed_fraction` | 0.6 | **1.0** | RC takes 100% of the seeded picks: frontier seeding into the saturated pre-Falkner archive is worthless for this run, and 1.0 makes seeding independent of frontier-pool health (the restored pool reported live counts `[0x10, 3, 5]`) |
+| `goexplore_seed_fraction` | 0.5 | **0.85** | raises the seeded share of the episodes left after the probe pick |
+| `goexplore_probe_fraction` | 0.25 | **0.125** | never-seeded probe workers drop from 4 of 16 to 2 of 16 |
+
+Modelled steady state: ~0.875 eligible x 0.85, so roughly **74% of run 2's
+episodes are RC-seeded**, with the honest series preserved (~26% plus the two
+dedicated honest workers). `reverse_curriculum_max_targets` stays at 4 — with
+restored honest rates the weak auto-targets 20 and 1213 have empty pools, so the
+RC draw concentrates on 39 / 66 / 45 by pool availability whatever the cap
+allows.
+
+The smokes also traced a **startup transient**: at load all 16 envs reset honest
+(seeding is decided only at episode dones, and `set_state_path` takes effect one
+reset later), so a 100-200-rollout window records 0-1 rc-seeded episodes even
+with perfect knobs. That closes plan risk R6 — the missed `rc_stats[45]` is a
+property of short runs, not a fault in the mechanism. In production the first
+~100-200 rollouts (~5-10% of the 2000 budget) are honest re-walks of mastered
+pre-Falkner territory before the fast seeded regime starts around rollout
+150-250.
+
+### Smoke evidence
+
+Both configs were smoke-run end to end on the real stack, into scratch output
+directories.
+
+- **`pre_falkner_v7`, 20 rollouts.** 20/20 fresh (`No checkpoint found ...
+  starting from scratch`), exit 0, ~2.6 min wall, no traceback. The three
+  `goal_stop_*` keys are present in both the metrics JSON and `info.pth`'s
+  `episode_data` (values `[]` — no episode completed inside 5120 env steps; key
+  presence was the acceptance). `stop_reason: "completed"`,
+  `early_stopped: False`, `total_rollouts: 20`. Story milestones priced without
+  error: the ladder logs `Battled Falkner=0%` at rollouts 10 and 20.
+- **`post_falkner_v7`, 200 rollouts** against the v6 checkpoint as a stand-in for
+  run 1's, run twice. All deterministic acceptance passed both times: strict load
+  at `param_count 835431` from episode 402; the manifest ingested into the
+  restored pool (`rc_pool[45]`, rank 1, copy byte-identical at 200554 bytes);
+  flag 45 persisted in `rc_targets` (`[39, 66, 20, 1213, 45]`, then
+  `[39, 20, 1213, 45]` — 66 exited naturally at its 0.8 exit rate, 45 held by
+  force-registration); continuation probes fired at 3050/3100/3150/3200 with all
+  eleven goal series persisted and 0/4 success, as expected for a policy never
+  trained past Falkner; the original v6 directory sha256-verified 2621/2621 after
+  restore both times, including the 135 `rc_*.state` evictions per run. It also
+  produced live proof of the committed milestone chain:
+  `[Checkpoint] first honest 'Battled Falkner' at step 12538 (episode 417)`,
+  recorded as a state plus a 12537-frame mp4.
+
+The scratch directories are ephemeral (session temp dir, not committed); the
+400-rollout confirmation smoke of the seeded regime past the startup transient
+(post4, rollouts 3000->3400, exit 0) recorded 12 rc-seeded episodes and 2
+flag-45 jobs, with `rc_stats[45]` at `{episodes: 2, successes: 0}` — PASS on
+all three acceptance criteria. Its result is recorded on the operations page.
+
+### Battle-start story milestone
+
+`story_milestones` gains `{"type": "trainer", "trainer_class": 1,
+"label": "Battled Falkner", "reward": 5}` in both configs — run 2 carries it too
+so the rung stays priced and observable after the handover. One-shot per fresh
+episode and not farmable: gym leaders do not re-battle. The win itself is paid
+separately by the checkpoint source on flag 1213, so the +5 is a deliberate tilt
+toward *entering*, which v6's probes showed was the missing step ("Entered
+Violet Gym" 0.9 at rollout 1600, "Battled Falkner" 0.0 at 800/1600/2400).
+
+### Docs
+
+New [operations/v7-falkner-split.md](operations/v7-falkner-split.md); index row
+in [`README.md`](README.md); v7 subsection in [`roadmap.md`](roadmap.md).
