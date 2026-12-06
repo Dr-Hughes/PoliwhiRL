@@ -157,3 +157,12 @@ measured. Plan changes are recorded here, not silently edited into 01–03.
 - Catching / healing / switching decisions are recorded in 02-implementation ("Considered and not
   adopted").
 - Full suite: **857 passed**.
+
+## 2026-12-06 — Full run launched
+
+- Commit `804d0c4`. Command: `nohup uv run python main.py --use_config configs/stages/pre_falkner_v8.json
+  > "Training Outputs/pre_falkner_v8/train.log" 2>&1 &` (PID in `train.pid`). From scratch
+  (`start.state`); 4000-rollout cap; about 6.9 s/rollout, roughly 7.5 h.
+- The first 50 rollouts are healthy: entropy 1.95 → 1.82, KL ≤ 0.012, clip ≤ 3.4%, and the first
+  honest "Talked To Mom" at 258 steps.
+- Judge with `tools/training_health_report.py --funnel` and the criteria in 01-measurement.md.
