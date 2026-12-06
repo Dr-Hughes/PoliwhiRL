@@ -82,11 +82,69 @@ Extends `pre_falkner_v7.json`; changes only:
 - `output_base_dir` / `load_checkpoint` → `pre_falkner_v8`;
 - `reverse_curriculum_ring: "log"`, `reverse_curriculum_interval: 64`,
   `reverse_curriculum_horizon: 8192`, `reverse_curriculum_buffer_size` unused in log mode;
-- I2 / I3 settings only if adopted.
+- I2 / I3 settings only if adopted;
+- `party_depth_level_reward: 6` (I7) and `aux_outcome_class_balance: true` (I9).
 
-**Held, on purpose:** `ppo_target_kl` stays 0.02 and the model geometry is unchanged, so v8 differs
-from v7 only in the RC ring (plus any adopted conditional item). The KL change remains an open owner
-decision, best tested in its own run.
+**Held, on purpose:** `ppo_target_kl` stays 0.02 and the trunk geometry is unchanged. The KL
+change remains an open owner decision, best tested in its own run.
+
+**Attribution, revised before launch.** The plan first kept v8 to one main intervention (the RC
+ring). Before launch the owner asked for catching, healing, switching and team levelling to be
+considered, and for an architecture review. Items I7–I9 came out of that. The run therefore changes
+four things at once: the ring, party depth, the battle block, and the aux weighting. The battle
+block changes the observation size, so v8 trains **from scratch** and cannot warm-start from v7.
+To attribute the result afterwards, use the segment eval (M3) on fixed states. The battle ledger
+separates battle competence (I7/I8) from reaching the gym (I1).
+
+## I7 — Party depth reward (team levelling)
+
+`rewards._party_depth_bonus`, config `party_depth_level_reward` (default 0, v8 6) and
+`party_depth_ranks` (default 3). It pays once per level threshold of the 2nd..Kth highest live
+(non-egg) party levels, keyed `("party_depth", rank * 1000 + level)` through
+`_milestone_refire_scale`. That gives per-episode dedup plus run-wide 1/sqrt(1+n) decay, so the
+same team level is not a farm across episodes. On a party-size change it rebaselines without
+paying, so a catch or a deposit is not itself a level-up. It counts in the milestone domain;
+the breakdown key is `party_depth`.
+
+Why: the baseline segment eval showed that party depth and HP separate Falkner wins from losses,
+and the lead's level does not. Levelling the lead alone is already paid by `level`. Levelling the
+bench is the "beneficial but hard to see" part, so it gets its own channel. It also gives a
+reason to switch in battle (experience goes to whoever took part) and to catch: a new member has
+a low level, so its first levels are cheap.
+
+## I8 — Battle decision block in the observation
+
+`RAM.get_battle_block()` → env var `battle_block` → `obs_layout.BATTLE_BLOCK_KEYS` (58 floats,
+appended to the scalars):
+
+- the active mon's 4 moves × (damaging, power/120, type effectiveness against the enemy's types,
+  STAB, PP fraction including PP-ups);
+- 6 party slots × (present, HP fraction, fainted, level/100, active, best effectiveness of the
+  slot's damaging moves with PP left against the enemy);
+- active level/100 and HP-healing items held (/10).
+
+Move types and the type chart are decoded from the ROM (`load_move_types`, `load_type_chart`,
+the TypeMatchups table, which a signature search finds at 0x34BB1). Before this, the policy could
+see the matchup types and the lead's HP, but not what its moves do against the enemy, nor
+anything about the bench. Switching and move choice were therefore guesswork from pixels. This
+was the architecture review's first recommendation.
+
+## I9 — Class-balanced auxiliary outcome loss
+
+`aux_outcome_class_balance` sets the next-outcome cross-entropy to use inverse-frequency class
+weights from the batch, capped by `aux_outcome_max_class_weight` (10). It also logs balanced
+accuracy as `rollout_aux_outcome_bal_acc`. Unweighted, "moved" and "other" dominate the batch, so
+the head can score high accuracy while never predicting `battle_started` or `map_changed`. Those
+are the affordances it exists to learn. This was the review's second recommendation.
+
+## Considered and not adopted (owner question, 2026-12-06)
+
+| Behaviour | Decision | Why |
+|---|---|---|
+| Catching | No change to the catch reward | Catches already pay (new species only, via `pokedex` and catch classification). Duplicates pay 0 because that was a farm (2026-10-23). `pokeball_count` is observed. I7 adds an indirect reason: new members level cheaply. |
+| Healing at a Pokémon Center | No direct reward | A heal event can be farmed: walk in, heal, leave, repeat. Healing is already valued through resource potential shaping, which counts the party HP/PP rise, and that term is invariant under the shaping test (M4). The whiteout penalty counts too. I8 adds `heal_items` and per-slot HP so the need is visible. |
+| Switching in battle | No direct reward | A switch action can be farmed (switch back and forth), and it is only good when it changes the outcome. I8 makes the information for a good switch visible (bench HP, best effectiveness), and I7 pays for the bench's levels. The battle outcome rewards stay the judge. |
+| Architecture rewrite | Not done | The review found no fundamental bottleneck: the trunk/CNN capacity is not what limits v7, as the Capacity section shows. Adopted: I8 and I9. Deferred to an A/B: attention pooling over the event memory in place of the current pooling. |
 
 ## I6 — Docs
 

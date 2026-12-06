@@ -212,6 +212,7 @@ def _build_ram_vector(
         ]
         + list(exit_sense if exit_sense is not None else (0.0, 0.0, 1.0))
         + [float(int(outcome) == i) for i in range(obs_layout.N_OUTCOMES)]
+        + [float(v) for v in env_vars.get("battle_block", (0.0,) * obs_layout.N_BATTLE_BLOCK)]
     )
     if len(scalars) != obs_layout.N_SCALARS:
         raise AssertionError(

@@ -28,7 +28,7 @@ Everything here is plain Python so the model can import it without pulling in
 the emulator.
 """
 from PoliwhiRL.checkpoints import DERIVED_FLAG_TABLE
-from PoliwhiRL.environment.RAM import BATTLE_TYPE_IDS
+from PoliwhiRL.environment.RAM import BATTLE_MOVE_FIELDS, BATTLE_TYPE_IDS, PARTY_SLOT_FIELDS
 
 # --- scalars ---------------------------------------------------------------
 
@@ -60,6 +60,15 @@ _BATTLE_ID_KEYS = (
     + tuple(f"own_type_{t}" for t in BATTLE_TYPE_IDS)
     + ("enemy_level", "battle_mon_hp_frac")
 )
+# Battle decision block (RAM.get_battle_block, v8): the active mon's moves
+# with type effectiveness against the enemy, and per-slot party state for
+# switching. Appended after the v7 scalars.
+BATTLE_BLOCK_KEYS = (
+    tuple(f"move{j}_{f}" for j in range(4) for f in BATTLE_MOVE_FIELDS)
+    + tuple(f"slot{i}_{f}" for i in range(6) for f in PARTY_SLOT_FIELDS)
+    + ("battle_mon_level", "heal_items")
+)
+N_BATTLE_BLOCK = len(BATTLE_BLOCK_KEYS)
 SCALAR_KEYS = (
     ("facing_up", "facing_down", "facing_left", "facing_right")
     + ("party_size", "party_level", "money", "pokedex_seen", "pokedex_owned")
@@ -80,6 +89,7 @@ SCALAR_KEYS = (
     # not yet entered this episode (gym_env._exit_sense).
     + ("exit_dir_x", "exit_dir_y", "exit_distance")
     + tuple(f"last_outcome_{name}" for name in OUTCOME_CLASSES)
+    + BATTLE_BLOCK_KEYS
 )
 N_SCALARS = len(SCALAR_KEYS)
 

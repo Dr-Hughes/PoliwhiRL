@@ -20,6 +20,8 @@ EXPECTED_DIFF = {
     "reverse_curriculum_interval": 64,
     "reverse_curriculum_horizon": 8192,
     "reverse_curriculum_milestone_rungs": True,
+    "party_depth_level_reward": 6,
+    "aux_outcome_class_balance": True,
 }
 
 

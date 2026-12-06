@@ -47,6 +47,28 @@ def _group_grad_norm(grads):
         return float(torch.stack([g.detach().pow(2).sum() for g in grads]).sum().sqrt().item())
 
 
+def outcome_class_weights(target, n_classes, max_weight):
+    """Inverse-frequency class weights for cross-entropy over ``target``:
+    n / (k * n_c) for the k classes present (mean weight per sample 1),
+    capped at ``max_weight``; absent classes get 0 (they contribute nothing
+    anyway)."""
+    counts = torch.bincount(target, minlength=n_classes).to(torch.float32)
+    present = counts > 0
+    w = torch.zeros(n_classes, dtype=torch.float32, device=target.device)
+    w[present] = target.numel() / (present.sum() * counts[present])
+    return w.clamp(max=float(max_weight))
+
+
+def balanced_accuracy(pred, target, n_classes):
+    """Mean per-class recall over the classes present in ``target``."""
+    recalls = []
+    for c in range(n_classes):
+        mask = target == c
+        if bool(mask.any()):
+            recalls.append(float((pred[mask] == c).float().mean()))
+    return sum(recalls) / len(recalls) if recalls else 0.0
+
+
 class PPOModel:
     def __init__(self, input_shape, action_size, config):
         self.config = config
@@ -195,6 +217,14 @@ class PPOModel:
         # Weight of the auxiliary next-outcome loss (see
         # PPOTransformer.outcome_head); 0 disables it.
         self.aux_outcome_coef = float(self.config.get("aux_outcome_coef", 0.1))
+        # Weight each outcome class by its inverse frequency in the batch
+        # (capped at aux_outcome_max_class_weight). Unweighted, "moved" and
+        # "other" dominate and the head never learns the rare, decision-
+        # relevant classes (battle_started, map_changed); see _aux_outcome_loss.
+        self.aux_outcome_class_balance = bool(self.config.get("aux_outcome_class_balance", False))
+        self.aux_outcome_max_class_weight = float(
+            self.config.get("aux_outcome_max_class_weight", 10.0)
+        )
         # Trunk geometry is now explicitly config-driven rather than falling
         # through to the PPOTransformer constructor defaults (which silently
         # gave a 2-layer/4-head/128-wide trunk regardless of the "4-layer"
@@ -314,13 +344,20 @@ class PPOModel:
         logits = self.actor_critic.predict_outcome(hidden[:, :-1], data["actions"][:, :-1])
         if not bool(valid.any()):
             return logits.sum() * 0.0
-        ce = nn.functional.cross_entropy(logits[valid], target[valid])
+        tgt = target[valid]
+        weight = None
+        if self.aux_outcome_class_balance:
+            weight = outcome_class_weights(tgt, logits.size(-1), self.aux_outcome_max_class_weight)
+        ce = nn.functional.cross_entropy(logits[valid], tgt, weight=weight)
         with torch.no_grad():
-            acc = (logits[valid].argmax(-1) == target[valid]).float().mean()
+            pred = logits[valid].argmax(-1)
+            acc = (pred == tgt).float().mean()
+            bal_acc = balanced_accuracy(pred, tgt, logits.size(-1))
         diag = getattr(self, "last_update_diag", None)
         if isinstance(diag, dict):
             diag["aux_outcome_loss"] = float(ce.detach().item())
             diag["aux_outcome_acc"] = float(acc.item())
+            diag["aux_outcome_bal_acc"] = float(bal_acc)
         return self.aux_outcome_coef * ce
 
     def _get_entropy_coef(self, step):

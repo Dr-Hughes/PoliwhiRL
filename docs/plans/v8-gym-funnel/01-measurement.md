@@ -115,6 +115,17 @@ Guard rails (a breach is a regression whatever happens to 1–4):
 - No source's per-episode honest maximum orders of magnitude above `frontier` (the farm check).
 - Honest unique-cells trend does not fall by more than 15% from its peak bucket to the last bucket
   (v7 fell 20%: 923 → 737).
+- Pre-launch additions (02, I7–I9):
+  - `party_depth` per-episode honest total stays small next to `frontier` and roughly flat over
+    the run. Rising totals mean the party is being churned (catch/deposit loops); the rebaseline
+    should stop that.
+  - `rollout_aux_outcome_bal_acc` rises over the first few hundred rollouts. A flat value near
+    1/k means the weighting is not reaching the rare classes.
+  - Battle ledger: the share of trainer battles entered with low party HP (`hp_in`) falls over the
+    run. This is the indirect sign that healing is being learned without a heal reward.
+
+Because v8 starts from scratch, "v7" numbers above are the targets to beat, not a warm-start
+baseline: the first ~300 rollouts re-learn the route to Violet.
 
 ## When to read what
 

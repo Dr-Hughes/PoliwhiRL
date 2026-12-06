@@ -112,6 +112,9 @@ _ROLLOUT_DIAG_SERIES = (
     # and battles do.
     ("aux_outcome_loss", "rollout_aux_outcome_loss"),
     ("aux_outcome_acc", "rollout_aux_outcome_acc"),
+    # Mean per-class recall: plain accuracy is dominated by "moved"/"other",
+    # so it can sit near 0.8 while battle_started is never predicted.
+    ("aux_outcome_bal_acc", "rollout_aux_outcome_bal_acc"),
 )
 
 

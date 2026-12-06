@@ -133,3 +133,27 @@ measured. Plan changes are recorded here, not silently edited into 01–03.
 - **Bug found and fixed:** on a run resumed from a pre-ledger checkpoint, `episode_battles` is shorter
   than `episode_seeded`, and the report paired them from the start. It now aligns from the end
   (test added). Suite: 837 passed.
+
+## 2026-12-06 — Pre-launch additions (owner request: catching, healing, switching, levelling; architecture review)
+
+- An architecture review by a subagent recommended no rewrite. Adopted: a battle observation block
+  and class-balanced aux loss. Deferred to an A/B run: attention pooling for event memory.
+- **I7 party depth** (`tests/test_party_depth.py`, 7 tests). `RAM.get_party_live_levels` excludes
+  eggs.
+- **I8 battle block** (`tests/test_battle_block.py`, 10 tests: synthetic RAM plus ROM type-chart
+  spot checks).
+  - Live check from three v7 `pre_f1213` snapshots driven into the Falkner battle (trainer
+    class 1, Pidgey, types Normal/Flying):
+    - Cyndaquil Lv13 reads Tackle power 0.29 and Ember power 0.33 with STAB. Both are ×1
+      against Normal/Flying, so the effectiveness is 0.
+    - In one snapshot both leads had fainted. Ledyba was flagged active in slot 2, with slots 0/1
+      fainted.
+    - The healing-item count read 2 and 1.
+  - Cost: 6 µs per read against about 12 ms per env step.
+- **I9 aux balance** (`tests/test_aux_outcome_balance.py`); new series `rollout_aux_outcome_bal_acc`.
+- The observation grew by 58 scalars, adding 7,424 params to the RAM encoder's first layer
+  (`test_tile_cnn` pin updated). **v8 trains from scratch.** A v7 checkpoint no longer loads
+  on this code, so any v7 segment-eval re-run needs commit `488b1f1`.
+- Catching / healing / switching decisions are recorded in 02-implementation ("Considered and not
+  adopted").
+- Full suite: **857 passed**.

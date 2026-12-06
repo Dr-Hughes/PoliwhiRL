@@ -6,5 +6,8 @@
     "reverse_curriculum_ring": "log",
     "reverse_curriculum_interval": 64,
     "reverse_curriculum_horizon": 8192,
-    "reverse_curriculum_milestone_rungs": true
+    "reverse_curriculum_milestone_rungs": true,
+
+    "party_depth_level_reward": 6,
+    "aux_outcome_class_balance": true
 }

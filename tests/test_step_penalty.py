@@ -83,6 +83,7 @@ class TestEpisodeBreakdown(unittest.TestCase):
                 "first_trainer_battle_win",
                 "catch",
                 "level",
+                "party_depth",
                 "frontier",
                 "menu",
                 "new_map",

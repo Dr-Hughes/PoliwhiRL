@@ -371,6 +371,24 @@ class Rewards:
 
         # ---- Level-up ----
         self.level_up_reward = config.get("level_up_reward", 10)
+        # ---- Party depth (v8, 2026-12-06; opt-in) ----
+        # The level reward above is keyed on TOTAL party level, so levelling a
+        # second Pokémon is worth no more than levelling the lead, and those
+        # thresholds are crossed in almost every episode, so they have long
+        # since decayed to ~5% of face value. Gym-leader battles are decided by
+        # party depth: from just outside the Falkner battle, v7's
+        # four-able-Pokémon start won 7/10 and its one-able start 2/8, with
+        # the same lead level. This pays level thresholds of the 2nd..Kth
+        # highest NON-EGG party levels separately, each keyed ("party_depth",
+        # rank * 1000 + level) through _milestone_refire_scale (run-wide
+        # decay, per-episode dedup). Raising a second Pokémon (switching it
+        # in to share exp, or levelling a catch) reaches new thresholds and
+        # pays near full price. Re-baselined across any party-size change,
+        # so a catch, a deposit/withdraw or a faint-and-release never pays
+        # by itself; the lead (rank 1) stays with the total-level channel.
+        self.party_depth_level_reward = float(config.get("party_depth_level_reward", 0.0))
+        self.party_depth_ranks = int(config.get("party_depth_ranks", 3))
+        self._prev_depth_levels = None
 
         # ---- Exploration (per-episode curiosity — see module docstring) ----
         # Per-episode first-visit coverage reward. Each cell pays
@@ -702,6 +720,7 @@ class Rewards:
             "first_trainer_battle_win": 0.0,
             "catch": 0.0,
             "level": 0.0,
+            "party_depth": 0.0,
             "frontier": 0.0,
             "menu": 0.0,
             "new_map": 0.0,
@@ -929,6 +948,7 @@ class Rewards:
         self._prev_pokedex_seen = None
         self._prev_pokedex_owned = None
         self._prev_level_party_size = None
+        self._prev_depth_levels = None
         self._prev_level_total = None
         self._prev_key_items_count = None
         self.goals.reset_episode_trackers()
@@ -1088,6 +1108,7 @@ class Rewards:
                 env_vars["pokedex_seen"], env_vars["pokedex_owned"]
             )
             r_level = self._global_level_bonus(party_size, party_level)
+            r_depth = self._party_depth_bonus(env_vars)
             r_key_item = self._global_key_item_bonus(env_vars.get("key_items_count", 0))
 
             r_battle, r_first_trainer_battle, r_first_trainer_win = self._battle_progress(env_vars)
@@ -1127,6 +1148,7 @@ class Rewards:
             self._episode_breakdown["pokedex"] += r_pokedex
             self._episode_breakdown["key_item"] += r_key_item
             self._episode_breakdown["level"] += r_level
+            self._episode_breakdown["party_depth"] += r_depth
             self._episode_breakdown["battle"] += r_battle
             self._episode_breakdown["first_trainer_battle"] += r_first_trainer_battle
             self._episode_breakdown["first_trainer_battle_win"] += r_first_trainer_win
@@ -1162,6 +1184,7 @@ class Rewards:
                 + r_maps_visited
                 + r_key_item
                 + r_level
+                + r_depth
                 + r_first_trainer_battle
                 + r_talk
                 + r_rung
@@ -1868,6 +1891,29 @@ class Rewards:
         reward = 0.0
         for t in range(prev_total + 1, int(party_level) + 1):
             reward += self.level_up_reward * self._milestone_refire_scale("level", t)
+        return reward
+
+    def _party_depth_bonus(self, env_vars):
+        """See party_depth_level_reward in __init__."""
+        if self.party_depth_level_reward <= 0:
+            return 0.0
+        live = env_vars.get("party_live_levels")
+        if live is None:
+            return 0.0
+        ranked = sorted((int(v) for v in live), reverse=True)
+        cur = tuple(
+            ranked[k] if k < len(ranked) else 0 for k in range(1, max(1, self.party_depth_ranks))
+        )
+        prev = self._prev_depth_levels
+        self._prev_depth_levels = (len(ranked), cur)
+        if prev is None or prev[0] != len(ranked):
+            return 0.0
+        reward = 0.0
+        for rank_idx, (old, new) in enumerate(zip(prev[1], cur), start=2):
+            for t in range(old + 1, new + 1):
+                reward += self.party_depth_level_reward * self._milestone_refire_scale(
+                    "party_depth", rank_idx * 1000 + t
+                )
         return reward
 
     def _global_key_item_bonus(self, key_items_count):

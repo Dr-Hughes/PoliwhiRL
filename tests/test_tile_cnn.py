@@ -182,7 +182,9 @@ class TestParameterCounts(unittest.TestCase):
     """(c) The measured total for the one architecture, built from its own
     defaults -- if the design moves, this number moves."""
 
-    TILE_TOTAL = 834_152
+    # +7,424 in v8: the 58-float battle block (obs_layout.BATTLE_BLOCK_KEYS)
+    # into the RAM encoder's 128-wide first layer.
+    TILE_TOTAL = 841_576
     TOLERANCE = 200
 
     def test_tile_variant_total(self):

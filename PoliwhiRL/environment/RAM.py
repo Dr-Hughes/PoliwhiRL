@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import math
+
 import numpy as np
 
 # Gen 2 move table (pokecrystal data/moves/moves.asm): 7 bytes per move —
@@ -39,6 +41,87 @@ def load_move_table(rom_path):
     return table
 
 
+# Move entry layout (pokecrystal data/moves/moves.asm): animation, effect,
+# power, type, accuracy, pp, effect chance. Verified 2026-12-06: Tackle
+# (33) reads type 0 NORMAL, Ember (52) 20 FIRE, Gust (16) 2 FLYING.
+_MOVE_TYPE_CACHE = {}
+
+
+def load_move_types(rom_path):
+    """{move_id: type constant} decoded once per ROM path."""
+    table = _MOVE_TYPE_CACHE.get(rom_path)
+    if table is None:
+        with open(rom_path, "rb") as fh:
+            rom = fh.read()
+        table = {
+            move: rom[MOVES_TABLE_ROM_OFFSET + (move - 1) * MOVE_ENTRY_LEN + 3]
+            for move in range(1, NUM_MOVES + 1)
+        }
+        _MOVE_TYPE_CACHE[rom_path] = table
+    return table
+
+
+# The ROM's TypeMatchups table (pokecrystal data/types/type_matchups.asm):
+# rows of (attacker type, defender type, effectiveness x10), 0xFE before the
+# Foresight-only rows, 0xFF at the end. Located by its first four rows
+# (NORMAL>ROCK, NORMAL>STEEL, FIRE>FIRE, FIRE>WATER, all x0.5), which occur
+# once in the ROM (0x34BB1; 110 rows). Pairs not listed are x1.
+_TYPE_CHART_SIGNATURE = bytes([0x00, 0x05, 0x05, 0x00, 0x09, 0x05, 0x14, 0x14, 0x05, 0x14, 0x15, 0x05])
+_TYPE_CHART_CACHE = {}
+
+
+def load_type_chart(rom_path):
+    """{(attacker type, defender type): multiplier} for the listed pairs."""
+    chart = _TYPE_CHART_CACHE.get(rom_path)
+    if chart is None:
+        with open(rom_path, "rb") as fh:
+            rom = fh.read()
+        i = rom.find(_TYPE_CHART_SIGNATURE)
+        if i < 0:
+            raise ValueError(f"type chart not found in {rom_path}")
+        chart = {}
+        while rom[i] != 0xFF:
+            if rom[i] == 0xFE:
+                i += 1
+                continue
+            atk, dfn, eff = rom[i], rom[i + 1], rom[i + 2]
+            # The Foresight rows (NORMAL/FIGHTING vs GHOST) repeat pairs that
+            # already have their normal entry; keep the first.
+            chart.setdefault((atk, dfn), eff / 10.0)
+            i += 3
+        _TYPE_CHART_CACHE[rom_path] = chart
+    return chart
+
+
+def type_effectiveness(chart, move_type, defender_types):
+    """Damage multiplier of a move type against a (one- or two-type)
+    defender: the product over its distinct types."""
+    mult = 1.0
+    for t in dict.fromkeys(defender_types):
+        mult *= chart.get((int(move_type), int(t)), 1.0)
+    return mult
+
+
+def effectiveness_feature(mult):
+    """log2 of the multiplier / 2, in [-1, 1] (x0.25 -> -1, x4 -> +1);
+    immunity (x0) maps to -1 as well."""
+    if mult <= 0:
+        return -1.0
+    return max(-1.0, min(1.0, math.log2(mult) / 2.0))
+
+
+# Items-pocket ids that restore HP (pokecrystal constants/item_constants.asm):
+# FULL_RESTORE 0x0E, MAX_POTION 0x0F, HYPER_POTION 0x10, SUPER_POTION 0x11,
+# POTION 0x12, FRESH_WATER 0x2E, SODA_POP 0x2F, LEMONADE 0x30,
+# MOOMOO_MILK 0x48, BERRY 0xAD, GOLD_BERRY 0xAE, BERRY_JUICE 0x8C.
+HP_HEAL_ITEMS = frozenset({0x0E, 0x0F, 0x10, 0x11, 0x12, 0x2E, 0x2F, 0x30, 0x48, 0x8C, 0xAD, 0xAE})
+
+# Per-move and per-party-slot features of the battle block (obs_layout
+# BATTLE_BLOCK_KEYS); kept here so the layout and the reader agree.
+BATTLE_MOVE_FIELDS = ("damaging", "power", "effect", "stab", "pp")
+PARTY_SLOT_FIELDS = ("present", "hp", "fainted", "level", "active", "best_effect")
+
+
 # Gen 2 type constants (pokecrystal constants/type_constants.asm) that a
 # Pokémon can have: NORMAL..STEEL are 0-9 without BIRD (6), FIRE..DARK 20-27.
 BATTLE_TYPE_IDS = (0, 1, 2, 3, 4, 5, 7, 8, 9, 20, 21, 22, 23, 24, 25, 26, 27)
@@ -60,6 +143,8 @@ class RAMManagement:
     def __init__(self, pyboy, rom_path=None):
         self.pyboy = pyboy
         self.move_table = load_move_table(rom_path) if rom_path else None
+        self.move_types = load_move_types(rom_path) if rom_path else None
+        self.type_chart = load_type_chart(rom_path) if rom_path else None
 
         # Memory locations
         self.room_player_is_in = 0xD148
@@ -334,6 +419,131 @@ class RAMManagement:
         level = min(int(self.get_memory_value(enemy + 0x0D)), 100) / 100.0
         return tuple(types(enemy) + types(own) + [level, hp_frac])
 
+    def _heal_item_count(self):
+        """Total quantity of HP-restoring items in the items pocket
+        (wNumItems 0xD892, then (id, quantity) pairs, 0xFF-terminated)."""
+        n = min(int(self.get_memory_value(self.item_pocket_count_addr)), 20)
+        total = 0
+        for k in range(n):
+            item = int(self.get_memory_value(self.item_pocket_count_addr + 1 + 2 * k))
+            if item == 0xFF:
+                break
+            if item in HP_HEAL_ITEMS:
+                total += int(self.get_memory_value(self.item_pocket_count_addr + 2 + 2 * k))
+        return total
+
+    def get_battle_block(self):
+        """Decision features for battle (v8, obs_layout BATTLE_BLOCK_KEYS):
+
+        * 4 moves x BATTLE_MOVE_FIELDS of the active mon (wBattleMon 0xC62C:
+          moves +0x02, PP +0x08 with PP-up bits): damaging, power / 120, type
+          effectiveness against the enemy's types (effectiveness_feature,
+          0 for status moves), STAB, PP fraction. Zeros outside battle.
+        * 6 party slots x PARTY_SLOT_FIELDS: present (non-egg), HP fraction,
+          fainted, level / 100, active (species and level match wBattleMon),
+          best effectiveness of the slot's damaging moves with PP left
+          against the enemy (-1 if it has none; 0 outside battle). This is
+          what a switch decision needs: who is healthy and who hits hard.
+        * active mon level / 100 (0 outside battle) and HP-healing items held
+          (/ 10, clipped), which is visible always.
+
+        All zeros without the ROM tables (no rom_path)."""
+        n_moves = 4 * len(BATTLE_MOVE_FIELDS)
+        n_party = 6 * len(PARTY_SLOT_FIELDS)
+        if self.move_table is None or self.move_types is None or self.type_chart is None:
+            return (0.0,) * (n_moves + n_party + 2)
+        in_battle = bool(self.get_battle_type())
+        enemy, own = 0xD206, 0xC62C
+        enemy_types = own_types = ()
+        own_species = own_level = None
+        if in_battle:
+            enemy_types = (
+                int(self.get_memory_value(enemy + 0x1E)),
+                int(self.get_memory_value(enemy + 0x1F)),
+            )
+            own_types = (
+                int(self.get_memory_value(own + 0x1E)),
+                int(self.get_memory_value(own + 0x1F)),
+            )
+            own_species = int(self.get_memory_value(own))
+            own_level = int(self.get_memory_value(own + 0x0D))
+
+        def pp_frac(move, raw):
+            base_pp = self.move_table[move][1]
+            cur, ups = raw & 0x3F, raw >> 6
+            full = base_pp + (base_pp // 5) * ups
+            return min(cur / full, 1.0) if full else 0.0
+
+        moves = []
+        for j in range(4):
+            move = int(self.get_memory_value(own + 0x02 + j)) if in_battle else 0
+            if not move or move not in self.move_table:
+                moves += [0.0] * len(BATTLE_MOVE_FIELDS)
+                continue
+            power = self.move_table[move][0]
+            mtype = self.move_types.get(move, 0)
+            damaging = power > 0
+            eff = (
+                effectiveness_feature(type_effectiveness(self.type_chart, mtype, enemy_types))
+                if damaging
+                else 0.0
+            )
+            moves += [
+                float(damaging),
+                min(power, 120) / 120.0,
+                eff,
+                float(damaging and mtype in own_types),
+                pp_frac(move, int(self.get_memory_value(own + 0x08 + j))),
+            ]
+
+        party = []
+        n = min(int(self.get_memory_value(self.num_pokemon_in_party)), 6)
+        active_found = False
+        for i in range(6):
+            if i >= n or int(self.get_memory_value(self.party_species + i)) == EGG_SPECIES:
+                party += [0.0] * len(PARTY_SLOT_FIELDS)
+                continue
+            base = self.party_base + 0x30 * i
+            cur_hp = self._read_be(base + 0x22, 2)
+            max_hp = self._read_be(base + 0x24, 2)
+            level = int(self.get_memory_value(base + 0x1F))
+            active = (
+                in_battle
+                and not active_found
+                and int(self.get_memory_value(self.party_species + i)) == own_species
+                and level == own_level
+            )
+            active_found = active_found or active
+            best = 0.0
+            if in_battle:
+                best = -1.0
+                for j in range(4):
+                    move = int(self.get_memory_value(base + 0x02 + j))
+                    if not move or move not in self.move_table:
+                        continue
+                    if not self.move_table[move][0]:
+                        continue
+                    if not int(self.get_memory_value(base + 0x17 + j)) & 0x3F:
+                        continue
+                    mult = type_effectiveness(
+                        self.type_chart, self.move_types.get(move, 0), enemy_types
+                    )
+                    best = max(best, effectiveness_feature(mult))
+            party += [
+                1.0,
+                min(cur_hp / max_hp, 1.0) if max_hp else 0.0,
+                float(cur_hp == 0),
+                min(level, 100) / 100.0,
+                float(active),
+                best,
+            ]
+
+        tail = [
+            min(own_level, 100) / 100.0 if in_battle else 0.0,
+            min(self._heal_item_count(), 10) / 10.0,
+        ]
+        return tuple(moves + party + tail)
+
     def get_menu_state(self):
         """(cursor_visible, cursor_row, cursor_col, yes_no_open, naming_open)
         from the on-screen tilemap (wTilemap 0xC4A0, 20x18): the menu arrow
@@ -407,6 +617,18 @@ class RAMManagement:
         return tuple(
             int(self.get_memory_value(self.party_base + 0x30 * i + 0x1F))
             for i in range(n)
+        )
+
+    def get_party_live_levels(self):
+        """Per-slot levels of the party's non-egg Pokémon, in party order.
+        For reward logic keyed on individual levels (Rewards
+        _party_depth_bonus): a held egg's level byte is a placeholder and
+        must not count as a party member (see get_party_levels)."""
+        n = min(self.get_memory_value(self.num_pokemon_in_party), 6)
+        return tuple(
+            int(self.get_memory_value(self.party_base + 0x30 * i + 0x1F))
+            for i in range(n)
+            if int(self.get_memory_value(self.party_species + i)) != EGG_SPECIES
         )
 
     def get_pokedex_seen(self):
@@ -556,8 +778,10 @@ class RAMManagement:
             "Y": y,
             "party_info": self.get_party_info(),
             "party_levels": self.get_party_levels(),
+            "party_live_levels": self.get_party_live_levels(),
             "party_resources": self.get_party_resources(),
             "battle_identity": self.get_battle_identity(),
+            "battle_block": self.get_battle_block(),
             "menu_state": self.get_menu_state(),
             "npc_objects": (npc := self.get_npc_objects()),
             "npc_tiles": tuple((x, y) for x, y, _m in npc),
