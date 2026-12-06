@@ -181,3 +181,37 @@ measured. Plan changes are recorded here, not silently edited into 01–03.
   - in the last buckets `top1_level` fell 5 → 2.5 and `pokedex_owned` 1 → 0.5: some honest
     episodes now stall before getting a starter (deepest flag 26/1735, Route 29 stalls).
   - Watch both at the next check.
+
+## 2026-12-06 — Check at rollout 650; resume bug fixed (`5fcdee3`)
+
+- **Bug:** `load_model` dropped every `episode_data` series not in its restore template. That is
+  everything created with `setdefault`: battles, behaviour, whiteouts, heals, wall bumps, walk
+  presses, level gains, top-3 levels and the aux-outcome rollout series. Every resume erased
+  their history; this predates v8. Fixed with a regression test. The run was stopped after the
+  rollout-650 save and resumed with `--add_rollouts 3350` (total 4000). The diagnostic series for
+  episodes 0–64 (rollouts 0–500) are lost. A partial copy for episodes 0–53 survives in
+  `_analysis/v8/behaviour_v8.csv`.
+- Rollout 650 (76 episodes), honest episodes:
+  - **Coverage rising:** maps per bucket [4.1, 6.7, 6.3, 6.7, 9.3, 6.0, 12.1, 18.1], cells 62 → 404.
+  - **Story moving:** flags 30/31/39/65/66 now fire honestly (18/15/13/15/3%), with the first honest
+    Egg return and "Learned To Catch". The earlier starter-loss worry has cleared: top level 5.4,
+    owned 1.0.
+  - **Optimisation:** entropy 1.36, still above the 0.6–1.2 band. KL is over target on 61% of
+    updates (41% at rollout 300); no hard-KL rollbacks; clip 6.6%; explained variance 0.87.
+    Aux balanced accuracy is about 0.97.
+  - **Reward mix (last quarter):** coverage 47%, story 34%, battle 12%, catching 5%. The story
+    share is first-ever checkpoint payments, which is expected early. No source is dominant.
+    `party_depth` is 0 because the party is still one Pokémon.
+  - **Behaviour** (episodes 65–75 only):
+    - Every wild battle is fled (196 per episode, 0 KOs).
+    - Trainer battles: about 1 per episode, 27% won, 73% whiteout or loss.
+    - Experience comes only from trainers: 20 per episode; level-ups in 27% of episodes.
+    - 0 balls thrown, 0 catches, 0 switches.
+    - Pokémon Center heals 1.5 per episode, heal items used 0.45 per episode, trainer battles
+      entered at 0.95 HP.
+- Guard rails: none is assessable yet, because they are judged over the last 200 episodes.
+  Flags 30/31/66 are far below 85%, as expected 16% into a from-scratch run.
+- **Watch:** blanket fleeing and no catching. The bench (and so `party_depth`) cannot grow without
+  catches, and wild battles are the cheap experience source. If wild KO and catch rates are still
+  about 0 by rollout ~1500, consider a v9 change that makes wild fights pay. Candidates:
+  first-KO-per-species novelty, or experience-based reward. Both must be farm-safe.
