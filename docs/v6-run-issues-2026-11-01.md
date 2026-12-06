@@ -1,5 +1,12 @@
 # open_world_v6 — run issues and where to start diagnosing
 
+> **Update 2026-12-06 (v8 plan):** issue 1 is closed: the 1333-cell plateau is the whole world
+> reachable before the first badge (v7 stopped at the same 1333 over the same 40 maps; the report
+> now prints a "world exhausted" verdict). Issue 4 is closed: `tests/test_shaping_invariance.py`
+> shows the discounted shaping return is path-invariant through the real step path, so the
+> −1,000-per-episode totals are undiscounted bookkeeping, not a living cost. See
+> [`plans/v8-gym-funnel/04-progress-log.md`](plans/v8-gym-funnel/04-progress-log.md).
+
 Snapshot taken 2026-11-01 11:45, about 9 h into the run.
 
 - Config: `configs/stages/open_world_v6.json`, started 02:43 with `--erase true`.

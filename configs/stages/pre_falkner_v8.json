@@ -1,0 +1,10 @@
+{
+    "extends": "pre_falkner_v7.json",
+    "output_base_dir": "./Training Outputs/pre_falkner_v8/",
+    "load_checkpoint": "./Training Outputs/pre_falkner_v8/Checkpoints",
+
+    "reverse_curriculum_ring": "log",
+    "reverse_curriculum_interval": 64,
+    "reverse_curriculum_horizon": 8192,
+    "reverse_curriculum_milestone_rungs": true
+}

@@ -1,5 +1,39 @@
 # Status
 
+## pre_falkner_v7 finished; v8 planned (2026-12-06)
+
+`pre_falkner_v7` ran its full 4000-rollout budget (561 episodes, 360 honest). The goal-stop
+monitor did not latch (`stop_reason: completed`).
+
+- **Early story is solid** (last 200 honest episodes): flag 30 99.5%, 31 89.5%, 66 86.5%.
+- **The Falkner battle is the bottleneck:** 17 starts (8.5%) and 3 wins over the last 200 honest
+  episodes. The criterion needed 20 starts and 8 wins in the last 10.
+- **Training was stable:** entropy 0.95 nats (84% in band), explained variance 0.93, no farming.
+- **The archive's 1333 cells is the whole world reachable before the first badge**, not a plateau
+  bug (v6 stopped at the same 1333). It reached that size at episode 308.
+
+What the v8 analysis found (details and numbers in
+[`plans/v8-gym-funnel/`](plans/v8-gym-funnel/00-overview.md)):
+
+1. **Violet Gym is a navigation funnel.** From inside the gym, the v7 policy leaves for the Ruins of
+   Alph in 78% of episodes and starts the Falkner battle in 14%.
+2. **Starting right outside the battle, it wins 45% of the battles it starts.** Party depth and HP at
+   entry separate wins from losses; level does not.
+3. **The reverse curriculum never practised the battle.** The RC ring dropped any slot that landed
+   in a battle or script. The nearest Beat-Falkner start was 901 steps out, in Sprout Tower 3F, and
+   every target had gaps of 1024–5632 steps.
+4. **The shaping potentials' −1,000-per-episode totals are invariant bookkeeping, not a cost**
+   (end-to-end test).
+
+v8 (`configs/stages/pre_falkner_v8.json`) changes only the RC ring (log-spaced, 64-step base,
+deferred slots) and adds priced trainer milestones (the Falkner battle start) as RC targets.
+
+How to check a run: `uv run python tools/training_health_report.py <info.pth> --funnel 10:7`,
+which now includes Battles, RC-ring health and a world-exhausted verdict. To measure a checkpoint on
+one segment in minutes, use `tools/segment_eval.py`.
+
+---
+
 ## open_world_v3 — first run to beat the gym (2026-10-29)
 
 From scratch, launched 2026-10-28 21:22 from commit `789cdba`; training code

@@ -1305,12 +1305,184 @@ def report_archive_growth(ed):
     growth_last_q = last_q[-1] - last_q[0] if len(last_q) > 1 else 0
     print(f"  archive size: {arch[0]} -> {arch[-1]} over {len(arch)} episodes")
     print(f"  growth in final quarter: {growth_last_q} cells")
+    final = max(arch)
+    first_final = next(i for i, v in enumerate(arch) if v == final)
+    print(f"  final size {final} first reached at episode {first_final}")
     if growth_last_q <= 0:
         print(
             "  WARNING: archive has been flat for the last quarter of the run — "
             "exploration plateau (compare honest coverage, probes and the persisted "
             "frontier pool)."
         )
+        # World exhausted (v8 plan M6): flat AND no honest discovery since
+        # the archive stopped growing. v6 and v7 both stopped at exactly 1333
+        # cells over the same 40 maps — every map reachable before the first
+        # badge — so a flat archive there meant "nothing left to find", not a
+        # broken archive update. That is a reason to hand over to the next
+        # stage, not to debug the archive.
+        # Spatial only: a new species seen or a level reached after that
+        # point is progress, but not new ground.
+        honest_after = [
+            e
+            for e in (ed.get("discovery_log") or [])
+            if not e.get("seeded") and int(e.get("episode", -1)) > first_final
+        ]
+        if not [e for e in honest_after if e.get("type") == "map"]:
+            print(
+                f"  WORLD EXHAUSTED at episode {first_final}: the archive has not grown "
+                "since and no honest new-map discovery has been logged after it — the "
+                "reachable world (under the current flags) is fully visited. "
+                f"Non-spatial honest discoveries since: {len(honest_after)}."
+            )
+
+
+def _honest_battles(ed):
+    battles = ed.get("episode_battles") or []
+    seeded = ed.get("episode_seeded") or []
+    # A run resumed from a checkpoint saved before the ledger existed has a
+    # shorter series covering only its newest episodes: align from the end.
+    offset = max(0, len(seeded) - len(battles))
+    out = []
+    for i, recs in enumerate(battles):
+        j = i + offset
+        if j < len(seeded) and seeded[j]:
+            continue
+        out.extend(recs or [])
+    return out
+
+
+def report_battles(ed, top_n=12):
+    """Per-battle ledger (battle_ledger.py; v8 plan M1), honest only."""
+    print("\n=== Battles (honest, per-battle ledger) ===")
+    if not ed.get("episode_battles"):
+        print("  no episode_battles data (runs saved before the battle ledger)")
+        return
+    recs = _honest_battles(ed)
+    if not recs:
+        print("  no honest battles recorded")
+        return
+    outcomes = ("won", "ko", "caught", "ended", "whiteout", "cut")
+    by_place = {}
+    for r in recs:
+        key = (tuple(r["map"]), int(r["type"]))
+        by_place.setdefault(key, []).append(r)
+    print(f"  {len(recs)} honest battles; by start map, most frequent first:")
+    header = "  " + f"{'map':<36}{'type':<8}{'n':>5}" + "".join(f"{o:>9}" for o in outcomes)
+    print(header + f"{'hp_in':>7}{'top_lv':>7}")
+    ranked = sorted(by_place.items(), key=lambda kv: -len(kv[1]))
+    for (m, bt), rs in ranked[:top_n]:
+        shares = "".join(f"{sum(r['outcome'] == o for r in rs) / len(rs):>9.0%}" for o in outcomes)
+        hp_in = _mean([r["hp_start"] for r in rs])
+        top_lv = _mean([r["top_level"] for r in rs])
+        print(
+            f"  {_map_label(*m):<36}{'trainer' if bt == 2 else 'wild':<8}{len(rs):>5}"
+            f"{shares}{hp_in:>7.2f}{top_lv:>7.1f}"
+        )
+    trainer = [r for r in recs if int(r["type"]) == 2 and r["outcome"] != "cut"]
+    if not trainer:
+        return
+    print("  trainer battles by trainer class — winners vs losers on the way in:")
+    by_class = {}
+    for r in trainer:
+        by_class.setdefault(int(r["trainer_class"]), []).append(r)
+    for cls, rs in sorted(by_class.items(), key=lambda kv: -len(kv[1])):
+        won = [r for r in rs if r["outcome"] == "won"]
+        lost = [r for r in rs if r["outcome"] == "whiteout"]
+
+        def fmt(group):
+            if not group:
+                return "—"
+            return (
+                f"top_lv {_mean([g['top_level'] for g in group]):.1f}, "
+                f"hp_in {_mean([g['hp_start'] for g in group]):.2f}, "
+                f"enemy_lv {_mean([g['enemy_level'] for g in group]):.1f}"
+            )
+
+        print(
+            f"    class {cls:>3}: n={len(rs):<4} won {len(won):<4} whiteout {len(lost):<4}"
+            f" | won: {fmt(won)} | lost: {fmt(lost)}"
+        )
+
+
+def report_funnel(d, bank, num, seeded=False):
+    """Per-cell honest (or seeded) episode counts for one map, as a grid
+    (v8 plan M2). Cells are the archive's quantised cells (CELL_SIZE tiles
+    square); '.' is a cell no episode of that kind has visited."""
+    va = d.get("visit_archive") or {}
+    counts = va.get("seeded_cell_counts" if seeded else "honest_cell_counts") or {}
+    cells = {
+        (int(k[2]), int(k[3])): int(counts.get(k, 0))
+        for k in (va.get("cells") or {})
+        if int(k[0]) == bank and int(k[1]) == num
+    }
+    kind = "seeded" if seeded else "honest"
+    print(f"\n=== Funnel: {_map_label(bank, num)} ({kind} episodes per archive cell) ===")
+    if not cells:
+        print("  no archive cells on this map")
+        return
+    max_x = max(x for x, _ in cells)
+    max_y = max(y for _, y in cells)
+    print("      " + "".join(f"{x:>5}" for x in range(max_x + 1)))
+    for y in range(max_y + 1):
+        row = "".join(
+            f"{cells[(x, y)]:>5}" if (x, y) in cells else f"{'.':>5}" for x in range(max_x + 1)
+        )
+        print(f"  {y:>3} {row}")
+    peak = max(cells.values())
+    print(f"  peak {peak}; cells under 10% of peak: {sum(v < 0.1 * peak for v in cells.values())}")
+
+
+def report_rc_ring(d, interval=None, near=256):
+    """Reverse-curriculum ring health (v8 plan M5): how close each target's
+    nearest stored start is, and the largest gap between ranks. Distances
+    come from the captures' rc_distance (steps before the fire)."""
+    print("\n=== Reverse-curriculum ring health ===")
+    cs = d.get("curriculum_state") or {}
+    pool = cs.get("rc_pool") or {}
+    rc = d.get("run_config") or {}
+    interval = int(interval or rc.get("reverse_curriculum_interval") or 512)
+    ring = rc.get("reverse_curriculum_ring", "linear (not recorded)")
+    print(f"  ring: {ring}, interval {interval}")
+    if not pool:
+        print("  no reverse-curriculum pool")
+        return
+    stats = cs.get("rc_stats") or {}
+    worst_rank1 = 0.0
+    for flag in sorted(pool, key=lambda f: int(f)):
+        rank1, gaps = [], []
+        for traj in pool[flag]:
+            dists = [
+                int(c.get("rc_distance"))
+                for _r, c in sorted((traj.get("caps") or {}).items())
+                if c.get("rc_distance") is not None
+            ]
+            if not dists:
+                continue
+            rank1.append(dists[0])
+            gaps.extend(b - a for a, b in zip(dists, dists[1:]))
+        if not rank1:
+            continue
+        med = float(sorted(rank1)[len(rank1) // 2])
+        worst_rank1 = max(worst_rank1, med)
+        st = stats.get(flag) or stats.get(int(flag)) or {}
+        succ = f"{st.get('successes', 0)}/{st.get('episodes', 0)}" if st else "—"
+        print(
+            f"  {_rung_label(int(flag)):<34} rank-1 distance median {med:>6.0f} max "
+            f"{max(rank1):>6}; largest rank gap {max(gaps) if gaps else 0:>6}; "
+            f"seeded success {succ}"
+        )
+        if med > near:
+            print(
+                f"    WARNING: the nearest practice start is {med:.0f} steps out "
+                f"(> {near}) — RC never starts next to this target"
+            )
+        # A linear ring stores one state per interval, so a gap of two or
+        # more intervals means a due slot was dropped (pre-v8 behaviour).
+        if gaps and max(gaps) >= 2 * interval and ring != "log":
+            print(
+                f"    WARNING: a {max(gaps)}-step gap between ranks — slots were "
+                "dropped (a due slot inside a battle or script)"
+            )
 
 
 def report_stepping(ed):
@@ -1961,6 +2133,32 @@ def main():
         "measures rollout_accepted_epochs against; run_config overrides it when "
         "present.",
     )
+    p.add_argument(
+        "--funnel",
+        action="append",
+        metavar="BANK:NUM",
+        help="Print a per-cell episode-count grid for this map (repeatable), "
+        "e.g. --funnel 10:7 for Violet Gym.",
+    )
+    p.add_argument(
+        "--seeded",
+        action="store_true",
+        help="With --funnel, count seeded episodes instead of honest ones.",
+    )
+    p.add_argument(
+        "--rc-interval",
+        type=int,
+        default=None,
+        help="reverse_curriculum_interval for the RC-ring health check; run_config "
+        "overrides it when present (default 512).",
+    )
+    p.add_argument(
+        "--rc-near",
+        type=int,
+        default=256,
+        help="RC-ring health warns when a target's median rank-1 distance exceeds "
+        "this many steps (default 256).",
+    )
     args = p.parse_args()
     args.conv_strides = _parse_conv_strides(args.conv_strides)
 
@@ -1985,6 +2183,7 @@ def main():
     report_domain_shares(ed)
     report_curriculum(ed, d)
     report_battle_and_catching(ed)
+    report_battles(ed)
     report_party_and_navigation(ed)
     report_stepping(ed)
     report_archive_growth(ed)
@@ -1992,6 +2191,10 @@ def main():
     report_time_to_frontier(ed, episode_length)
     report_checkpoints(ed, d)
     report_probes(ed, args.probe_episode_length, args.long_probe_episode_length)
+    report_rc_ring(d, args.rc_interval, args.rc_near)
+    for spec in args.funnel or []:
+        bank, num = (int(v) for v in spec.split(":"))
+        report_funnel(d, bank, num, seeded=args.seeded)
 
 
 if __name__ == "__main__":

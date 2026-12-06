@@ -107,6 +107,7 @@ from PoliwhiRL.checkpoints import (
 from .goals import GoalsManager
 from .visit_archive import VisitArchive, map_rung_id, trainer_rung_id
 from .domain_reward_balancer import DomainRewardBalancer, discovery_domain
+from .battle_ledger import BattleLedger
 
 _VALID_BATTLE_TYPES = (0, 1, 2)
 _VALID_PLAYER_STATES = (0, 1, 2, 4)
@@ -730,6 +731,7 @@ class Rewards:
         self._flag_table_fired = {}
         self._last_checkpoint_progress_reward = 0.0
         self._last_step_checkpoint_fires = []
+        self._last_step_milestone_fires = []
         self._prev_pokedex_seen = None
         self._prev_pokedex_owned = None
         self._prev_level_party_size = None
@@ -883,6 +885,7 @@ class Rewards:
         self._event_flags_fired_pending = set()
         self._last_step_event_fires = []
         self._last_step_checkpoint_fires = []
+        self._last_step_milestone_fires = []
         self._episode_max_pokedex_seen = 0
         self._episode_max_pokedex_owned = 0
         self._episode_max_level = 0
@@ -1015,9 +1018,13 @@ class Rewards:
             "lead_level_gains": self._episode_lead_level_gains,
             "nonlead_level_gains": self._episode_nonlead_level_gains,
             "top3_levels": list(self._episode_top3_levels),
+            "battles": self._battle_ledger.export(),
         }
 
     def _reset_episode_diagnostics(self):
+        if getattr(self, "_battle_ledger", None) is None:
+            self._battle_ledger = BattleLedger()
+        self._battle_ledger.reset()
         self._episode_heals = 0
         self._episode_wall_bumps = 0
         self._episode_walk_presses = 0
@@ -1038,6 +1045,7 @@ class Rewards:
         # Only holds THIS step's event-flag fires; invalid frames report none.
         self._last_step_event_fires = []
         self._last_step_checkpoint_fires = []
+        self._last_step_milestone_fires = []
 
         valid = is_ram_state_valid(env_vars)
         self._invalid_streak = 0 if valid else self._invalid_streak + 1
@@ -1101,6 +1109,7 @@ class Rewards:
             r_fpot = self._frontier_potential_shaping(env_vars)
             r_rpot = self._resource_potential_shaping(env_vars)
             self._track_episode_diagnostics(env_vars, button_press)
+            self._battle_ledger.observe(env_vars, self._episode_catches)
             progressed = (
                 r_flag > 0
                 or r_event > 0
@@ -1623,6 +1632,7 @@ class Rewards:
         self._milestone_thresholds_paid.add(mkey)
         self._checkpoint_fires_pending.add(rung)
         self.milestone_fire_step_log.append([rung, int(self.steps)])
+        self._last_step_milestone_fires.append(rung)
         n = self.visit_archive.checkpoint_fire_count(rung, seeded=self.episode_seeded)
         if self.episode_seeded:
             return self.seeded_checkpoint_progress_reward / math.sqrt(1.0 + n)
@@ -2424,6 +2434,14 @@ class Rewards:
     def checkpoint_fires(self):
         """Durable checkpoint flags that transitioned on the current step."""
         return list(self._last_step_checkpoint_fires)
+
+    def milestone_fires(self):
+        """Priced trainer story-milestone rungs (trainer_rung_id) that fired
+        on the current step — e.g. 524289, first battle with Falkner. Kept
+        apart from checkpoint_fires so the flag-only consumers of that list
+        are unchanged; gym_env's reverse-curriculum capture reads both when
+        reverse_curriculum_milestone_rungs is on (v8 plan I2)."""
+        return list(self._last_step_milestone_fires)
 
     # ------------------------------------------------------------------ #
     # Progress queries (used by RAM observation builder & plotting)       #

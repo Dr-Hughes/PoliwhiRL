@@ -135,3 +135,28 @@ graph are the other documented-not-yet-implemented items
 - The walkability-inference implementation range `tools/world_map.py:159-200` is
   carried over from prior reconnaissance; only the docstring (`:8-14`) and the
   legend (`:217-219`) were re-read in this pass.
+
+## `tools/segment_eval.py` — measure a checkpoint on one segment (2026-12-06)
+
+Runs a checkpoint from one or more save states in parallel CPU processes, with no gradient. Actions
+are sampled through `PPOModel.get_action` (the assisted behaviour policy, as in training; `--base`
+for the raw policy). The checkpoint's visit archive is loaded so the observation matches training.
+
+For each episode it writes a JSON record: flags and milestone rungs fired with their steps, cells
+per map, the battle ledger, the final map and the truncation cause. It also prints a summary of
+goal reach (`--goal flag:N`, `rung:N`, `map:B:N`), per-start-state counts, battle outcomes by
+(map, type, trainer class), and per-map funnels (`--funnel B:N`). At about 85 steps/s per worker, a
+64 × 4096-step evaluation takes a few minutes, against about 14 h for a training run. The v8
+baselines it produced are in `docs/plans/v8-gym-funnel/04-progress-log.md`.
+
+## New `training_health_report.py` sections (v8 plan)
+
+- **Battles (honest, per-battle ledger):** outcome shares per (map, wild/trainer) and, per trainer
+  class, winners vs losers on top level, HP and enemy level at the start. Reads
+  `episode_battles` (runs saved since the battle ledger).
+- **Reverse-curriculum ring health:** per RC target, the rank-1 `rc_distance` (median and max), the
+  largest gap between ranks, and seeded success. Warns when the nearest start is beyond `--rc-near`
+  (default 256) or, for a linear ring, when a gap shows a dropped slot.
+- **World-exhausted verdict** in Archive growth: printed when the archive is flat and no honest
+  new-map discovery has come since it reached its final size.
+- **`--funnel BANK:NUM [--seeded]`:** per-cell episode-count grid for a map.

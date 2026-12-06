@@ -1548,3 +1548,110 @@ class TestCapacityTileGridReceptiveField(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------------------
+# v8 plan: Battles, funnel, RC-ring health, world-exhausted verdict
+# ---------------------------------------------------------------------------
+from tools.training_health_report import (  # noqa: E402
+    report_battles,
+    report_funnel,
+    report_rc_ring,
+)
+
+
+def _battle(outcome, cls=1, top=12, hp=1.0, bt=2, m=(10, 7)):
+    return {
+        "map": list(m),
+        "type": bt,
+        "trainer_class": cls if bt == 2 else 0,
+        "enemy_level": 9,
+        "lead_level": top,
+        "top_level": top,
+        "hp_start": hp,
+        "able_start": 1 / 6,
+        "hp_end": 0.0,
+        "ko": 1,
+        "outcome": outcome,
+        "steps": 40,
+    }
+
+
+class TestV8ReportSections(unittest.TestCase):
+    def test_battles_honest_only_and_winners_vs_losers(self):
+        ed = {
+            "episode_seeded": [False, True, False],
+            "episode_battles": [
+                [_battle("won", top=14, hp=0.9), _battle("ko", bt=1, m=(24, 3))],
+                [_battle("won", top=40)],  # seeded: excluded
+                [_battle("whiteout", top=10, hp=0.4)],
+            ],
+        }
+        out = _capture(report_battles, ed)
+        self.assertIn("3 honest battles", out)
+        self.assertIn("class   1: n=2    won 1    whiteout 1", out)
+        self.assertIn("won: top_lv 14.0, hp_in 0.90", out)
+        self.assertIn("lost: top_lv 10.0, hp_in 0.40", out)
+
+    def test_battles_series_shorter_than_episodes_aligns_from_the_end(self):
+        # Resumed from a pre-ledger checkpoint: battles cover the last 2 only.
+        ed = {
+            "episode_seeded": [False, False, True, False],
+            "episode_battles": [[_battle("won")], [_battle("whiteout")]],
+        }
+        out = _capture(report_battles, ed)
+        self.assertIn("1 honest battles", out)
+        self.assertIn("whiteout 1", out)
+
+    def test_battles_absent_series_is_reported_not_crashed(self):
+        self.assertIn("no episode_battles data", _capture(report_battles, {}))
+
+    def test_funnel_grid(self):
+        d = {
+            "visit_archive": {
+                "cells": {(10, 7, 0, 0): 1, (10, 7, 1, 1): 1, (24, 3, 0, 0): 1},
+                "honest_cell_counts": {(10, 7, 0, 0): 5, (10, 7, 1, 1): 191},
+                "seeded_cell_counts": {(10, 7, 0, 0): 2},
+            }
+        }
+        out = _capture(report_funnel, d, 10, 7)
+        self.assertIn("VIOLET_GYM", out)
+        self.assertRegex(out, r"\n\s+0\s+5\s+\.\n")
+        self.assertRegex(out, r"\n\s+1\s+\.\s+191\n")
+        self.assertIn("cells under 10% of peak: 1", out)
+        seeded = _capture(report_funnel, d, 10, 7, seeded=True)
+        self.assertRegex(seeded, r"\n\s+1\s+\.\s+0\n")
+
+    def test_rc_ring_flags_far_rank1_and_dropped_slots(self):
+        def traj(dists):
+            return {"episode": 1, "caps": {i + 1: {"rc_distance": v} for i, v in enumerate(dists)}}
+
+        d = {
+            "run_config": {"reverse_curriculum_interval": 512},
+            "curriculum_state": {
+                "rc_pool": {1213: [traj([901, 1925, 2437])], 30: [traj([135, 647])]},
+                "rc_stats": {1213: {"episodes": 9, "successes": 1}},
+            },
+        }
+        out = _capture(report_rc_ring, d)
+        self.assertIn("rank-1 distance median    901", out)
+        self.assertIn("seeded success 1/9", out)
+        self.assertIn("nearest practice start is 901 steps out", out)
+        self.assertIn("1024-step gap", out)
+        flag30 = out.split("flag 30")[1].split("flag 1213")[0]
+        self.assertNotIn("WARNING", flag30)
+
+    def test_world_exhausted_needs_flat_archive_and_no_honest_map_discovery(self):
+        ed = {
+            "episode_archive_size": [10, 50, 100, 100, 100, 100, 100, 100],
+            "discovery_log": [
+                {"episode": 1, "type": "map", "seeded": False},
+                {"episode": 5, "type": "pokedex_seen", "seeded": False},
+                {"episode": 6, "type": "map", "seeded": True},
+            ],
+        }
+        out = _capture(report_archive_growth, ed)
+        self.assertIn("final size 100 first reached at episode 2", out)
+        self.assertIn("WORLD EXHAUSTED at episode 2", out)
+        ed["discovery_log"].append({"episode": 7, "type": "map", "seeded": False})
+        self.assertNotIn("WORLD EXHAUSTED", _capture(report_archive_growth, ed))

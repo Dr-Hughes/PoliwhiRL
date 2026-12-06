@@ -1,0 +1,135 @@
+# 04 — Progress log
+
+Newest entries at the bottom. Each entry says what was done, how it was tested, and what was
+measured. Plan changes are recorded here, not silently edited into 01–03.
+
+## 2026-12-06 — Plan written
+
+- Read the v7 run (`Training Outputs/pre_falkner_v7`, 4000 rollouts, `stop_reason: completed`).
+- Found the gym funnel (entrance ≈191 → Falkner row ≈5 honest episodes per cell), the RC ring's
+  dropped-slot defect (1213 rank 1 at 901 steps), and the fact that the 1333-cell archive is the
+  whole reachable world.
+- Dropped the talk-novelty and stagnation-reset ideas from the first summary (reasons in 02).
+
+## 2026-12-06 — Step 1: M4 shaping invariance — PASS
+
+- `tests/test_shaping_invariance.py` (4 tests) drives `Rewards.calculate_reward` with the domain
+  balancer on and the stagnation watchdog ending the episode. Discounted shaping return =
+  −γΦ(first observation) on any path; budget truncation = γᵀΦ_T − γΦ₁; potentials are identical
+  with the balancer on and off.
+- One intended exception, now pinned by a test: `resource_potential` withholds the whiteout heal
+  (the faint stays a cost).
+- Verdict: the −1,076 per honest episode is the undiscounted bookkeeping of invariant shaping, not a
+  living cost. v6-run-issues issue 4 is closed. No code change.
+
+## 2026-12-06 — Step 2: M1 / M2 / M5 / M6 — done
+
+- M1: `PoliwhiRL/environment/battle_ledger.py`, wired into `Rewards` (observe after the per-step
+  diagnostics; exported as `episode_event_counts["battles"]`), stored as
+  `episode_data["episode_battles"]` (in `info.pth`, not in `training_metrics.json`, whose key list
+  is explicit). 7 unit tests, including one through `Rewards`.
+- M2/M5/M6 in `training_health_report.py`: `--funnel BANK:NUM [--seeded]`, an RC-ring health section,
+  and a world-exhausted verdict. `run_config` now records the RC ring mode, interval and horizon.
+  5 new report tests (110 total in the file).
+- On the v7 `info.pth`:
+  - RC-ring health warns on dropped slots for flags 20 (a 5632-step gap), 31, 65, 66 and 1213. Rank-1
+    medians: 1213 = 901, 65 = 764, 20 = 842.
+  - "WORLD EXHAUSTED at episode 308".
+  - The (10, 7) funnel reproduces the plan's numbers.
+- Plan change: the M5 warning rule was replaced (see 01) because the draft rule did not fire on v7's
+  901-step case.
+
+## 2026-12-06 — Step 3: M3 segment-eval tool + baselines
+
+- `tools/segment_eval.py`: parallel CPU episodes from save states, checkpoint archive loaded,
+  assisted behaviour policy. A 2-episode × 256-step smoke run worked (about 3 s per episode).
+- **Baseline A — from inside Violet Gym** (all 30 `*_b10_m7_*` v7 snapshots, 64 episodes × 4096
+  steps; `Training Outputs/_analysis/v8/baseline_gym.json`):
+  - Falkner battle started 9/64 (14%), won 2/64 (3%).
+  - **Left for the Ruins of Alph inner chamber in 50/64 (78%)**; Route 36 55/64 (86%).
+  - Every episode ran to the 4096-step cap (no stagnation ending: the Ruins keep paying coverage).
+  - Falkner battles: 7 of 9 whiteouts. Three losses began at 9–12% party HP; the two wins at 84–88%.
+  - Wild battles: about 95% "ended" (fled). Gym trainers (class 56 in Sprout Tower) are won 52/63.
+- **Baseline B — from the three `pre_f1213` states** (30 episodes × 3072 steps;
+  `baseline_prebattle.json`):
+  - Battle started 22/30 (73%; 27% walk away from the leader), won 10/30 (33%), **10/22 of started
+    battles won (45%)**.
+  - Wins: median 142 steps, 2 KOs. Losses: median 391 steps, 0.75 KOs.
+  - By state: the four-able-Pokémon state (hp 0.88) wins 7/10. The single-able-Pokémon state
+    (hp 0.84) wins 2 of 8 battles started. The hp 0.45 state wins 1 of 4.
+  - Lead level 13–14 in wins and losses alike.
+- **Decisions:**
+  - **I2 adopted.** Most gym episodes are lost before the battle starts (78% walk off to the Ruins,
+    and 27% walk away even from the pre-battle state), so priced trainer milestones (the battle-start
+    rung 524289) become RC targets.
+  - **I3 deferred.** Level does not separate wins from losses, so option (b) (price top level) has no
+    support. Party depth and HP at entry do separate them, but the general lever to try first is
+    practice: v7 never seeded the battle (its nearest 1213 start was 901 steps away in Sprout Tower).
+    Revisit with v8's ledger if honest entered-battle wins stay under 50% while RC rank-1 success on
+    1213 is at least 50%.
+- **New finding, not acted on in v8:** the Ruins of Alph pull (130 cells of per-episode coverage on
+  one map) outbids the gym even from inside it. A general fix (for example, coverage decay keyed on
+  map-level honest visits) would change the reward economy, so it is held for a separate run to
+  keep v8 attributable. Logged as a v9 candidate.
+
+## 2026-12-06 — Step 4: I1 RC ring — done
+
+- `PoliwhiRL/environment/rc_ring.py`: `LinearRing` (the pre-v8 deque) and `LogSpacedRing` (at most 2
+  states per age level, youngest and oldest kept, horizon-bounded), plus `make_ring(config)`.
+- `gym_env._maybe_buffer_rc_state`: a due slot that lands in a battle or script is **deferred** to the
+  next clean step (always on; it was a bug).
+- Simulated at base 64 / horizon 8192, the ring holds ages 0, 64, 128, 192, 256, 320, 512, 704, 1088,
+  1472, 2240, 3008, 4544, 6080. That is 14 states (≈2.7 MB per env), with consecutive ranks at most
+  2× apart.
+- `tests/test_rc_ring.py` (12): rank 1 newest, ≤2× spacing after warm-up, horizon and size bounds,
+  ≤2 states per level, irregular offers, deferral through the real `gym_env` method, and a
+  Falkner-like tail where rank 1 lands at the last clean step before a 390-step battle. Existing RC,
+  Go-Explore and seeding tests still pass.
+
+## 2026-12-06 — Step 5: I2 priced trainer milestones as RC rungs — done (adopted, see step 3)
+
+- `Rewards.milestone_fires()` reports priced trainer rungs on their fire step, kept out of
+  `checkpoint_fires()` so the flag-only consumers are unchanged.
+- `gym_env` captures the ring on those fires (`reverse_curriculum_milestone_rungs`).
+- The agent counts honest fires of priced trainer rungs in the competence window and judges RC
+  success on `milestone_fire_steps`.
+- `tests/test_rc_milestone_rungs.py` (6): fire-step reporting, unpriced classes ignored, rung chosen
+  as a weak target only when enabled, capture through the real method.
+
+## 2026-12-06 — Step 6: I4 best-goal checkpoint, I5 v8 config — done
+
+- `GoalStopMonitor.goal_score()` = honest wins per reach window. `take_best_goal()` (full window,
+  strict improvement) and its state are persisted. The agent saves `Checkpoints/best_goal/` the
+  rollout the score improves. 4 new monitor tests (17 in the file).
+- `configs/stages/pre_falkner_v8.json` extends v7. `tests/test_v8_config.py` (4) asserts that the only
+  differences are the planned keys plus the output paths derived from them.
+- `tests/test_battle_and_milestone_rewards.py::test_zero_by_default` updated for the new `battles`
+  key in the event counts.
+- Full suite: **836 passed**.
+
+## 2026-12-06 — Step 7 (docs)
+
+- `docs/status.md` rewritten around v7's result and this plan; plan added to `docs/README.md`;
+  v6-run-issues issues 1 and 4 closed; `docs/operations/tooling.md` covers `segment_eval.py` and
+  the new report sections.
+
+## 2026-12-06 — Smoke training run (60 rollouts, warm start from a copy of v7)
+
+- Setup: `Training Outputs/_smoke_v8/` is a copy of v7's `Checkpoints/` and `goexplore_snapshots/`
+  with every path in `info.pth` rewritten, so pool pruning cannot touch the v7 directory. Command:
+  `uv run python main.py --use_config configs/stages/pre_falkner_v8.json --output_base_dir
+  "./Training Outputs/_smoke_v8/" --add_rollouts 60`. Exit 0; no errors in the log.
+- `run_config` records `reverse_curriculum_ring: log`, interval 64, horizon 8192.
+- **New RC captures are log-spaced, with rank 1 next to the fire.** Flag 39 trajectories (rc_distance,
+  rank 1 →): `[11, 75, 139, 203, 267, 395, 646, 971]`, `[66, 132, 196, 260, 324, 444, 580]`,
+  `[27, 91, 155, 219, 283, 517, 667]`. Rank-1 median 27 against v7's 251, which meets the ≤128
+  criterion. The other targets' pools are still v7 trajectories (no new honest fire in 60 rollouts).
+- The battle ledger populates in real training: 335 honest battles over 4 episodes. Trainer-battle
+  losses show the low-HP entry seen in the segment eval (Sprout Tower class 56: winners hp_in 0.46,
+  losers 0.17).
+- Not exercised: the Falkner battle-start rung as a target. The restored v7 competence window
+  predates I2, so the rung needs new honest fires to get a rate. A fresh v8 run builds it from
+  episode 0, and the unit tests cover the selection.
+- **Bug found and fixed:** on a run resumed from a pre-ledger checkpoint, `episode_battles` is shorter
+  than `episode_seeded`, and the report paired them from the start. It now aligns from the end
+  (test added). Suite: 837 passed.

@@ -60,6 +60,11 @@ class GoalStopMonitor:
         self._win_window = deque(maxlen=self.window)
         # entered-bools, appended for EVERY honest episode (criterion c).
         self._reach_window = deque(maxlen=self.reach_window)
+        # won-bools for EVERY honest episode, same length as the reach window:
+        # goal_score() = honest wins per reach window, the best-goal
+        # checkpoint's selection metric (v8 plan I4).
+        self._honest_win_window = deque(maxlen=self.reach_window)
+        self.best_goal_score = -1
         self._stop_counts = None
 
     def record(self, entered, won, honest):
@@ -68,6 +73,7 @@ class GoalStopMonitor:
             return
         entered = bool(entered)
         self._reach_window.append(entered)
+        self._honest_win_window.append(bool(won) and entered)
         if entered:
             self.total_entered += 1
             won = bool(won)
@@ -105,6 +111,27 @@ class GoalStopMonitor:
             }
         return self.stopped
 
+    def goal_score(self):
+        """Honest wins in the last ``reach_window`` honest episodes — how often
+        a from-scratch episode completes the stage objective right now. NaN
+        while disabled; meaningful once the window is full."""
+        if not self.enabled:
+            return float("nan")
+        return int(sum(self._honest_win_window))
+
+    def take_best_goal(self):
+        """True (and records the new best) when the window is full and
+        goal_score() strictly beats the best so far — the agent then writes
+        Checkpoints/best_goal/. Strict, so a plateau does not rewrite the
+        checkpoint every save, and the earliest policy at a score is kept."""
+        if not self.enabled or len(self._honest_win_window) < self.reach_window:
+            return False
+        score = self.goal_score()
+        if score > self.best_goal_score:
+            self.best_goal_score = score
+            return True
+        return False
+
     def reason_counts(self):
         """The deciding counts at latch time, for the stop print."""
         return dict(self._stop_counts or {})
@@ -134,6 +161,8 @@ class GoalStopMonitor:
             "total_won": int(self.total_won),
             "win_window": [bool(v) for v in self._win_window],
             "reach_window": [bool(v) for v in self._reach_window],
+            "honest_win_window": [bool(v) for v in self._honest_win_window],
+            "best_goal_score": int(self.best_goal_score),
             "stopped": bool(self.stopped),
         }
 
@@ -153,5 +182,10 @@ class GoalStopMonitor:
         reach = state.get("reach_window")
         if reach is not None:
             self._reach_window = deque((bool(v) for v in reach), maxlen=self.reach_window)
+        hwin = state.get("honest_win_window")
+        if hwin is not None:
+            self._honest_win_window = deque((bool(v) for v in hwin), maxlen=self.reach_window)
+        if state.get("best_goal_score") is not None:
+            self.best_goal_score = int(state["best_goal_score"])
         if state.get("stopped") is not None:
             self.stopped = bool(state["stopped"])

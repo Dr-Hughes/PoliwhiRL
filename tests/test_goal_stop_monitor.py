@@ -231,3 +231,53 @@ class TestAgentWiring(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBestGoalScore(unittest.TestCase):
+    """v8 plan I4: honest wins per reach window, and the best-goal latch."""
+
+    def _mon(self, **kw):
+        cfg = dict(enabled=True, win_flags=[1213], enter_rungs=[524289], reach_window=5)
+        cfg.update(kw)
+        return GoalStopMonitor(**cfg)
+
+    def test_score_counts_honest_wins_in_reach_window(self):
+        m = self._mon()
+        for entered, won, honest in [
+            (True, True, True),
+            (True, True, False),  # seeded: ignored
+            (True, False, True),
+            (False, False, True),
+            (True, True, True),
+        ]:
+            m.record(entered, won, honest)
+        self.assertEqual(m.goal_score(), 2)
+
+    def test_best_goal_needs_full_window_and_strict_improvement(self):
+        m = self._mon()
+        for _ in range(4):
+            m.record(True, True, True)
+        self.assertFalse(m.take_best_goal())  # window not full
+        m.record(True, True, True)
+        self.assertTrue(m.take_best_goal())  # 5/5
+        self.assertFalse(m.take_best_goal())  # equal: no rewrite
+        m.record(False, False, True)
+        self.assertFalse(m.take_best_goal())  # 4/5 < best
+        self.assertEqual(m.best_goal_score, 5)
+
+    def test_state_round_trip_keeps_best_and_window(self):
+        m = self._mon()
+        for won in (True, False, True, True, True):
+            m.record(True, won, True)
+        m.take_best_goal()
+        m2 = self._mon()
+        m2.set_state(m.get_state())
+        self.assertEqual(m2.goal_score(), 4)
+        self.assertEqual(m2.best_goal_score, 4)
+        self.assertFalse(m2.take_best_goal())
+
+    def test_disabled_scores_nan_and_never_takes_best(self):
+        m = self._mon(enabled=False)
+        m.record(True, True, True)
+        self.assertNotEqual(m.goal_score(), m.goal_score())
+        self.assertFalse(m.take_best_goal())

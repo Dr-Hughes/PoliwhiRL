@@ -18,6 +18,7 @@ from PoliwhiRL.utils.visuals import (
     write_trajectory_row,
 )
 from .rewards import Rewards, is_ram_state_valid
+from .rc_ring import make_ring
 from .visit_archive import VisitArchive, map_rung_id
 from .domain_reward_balancer import DomainRewardBalancer
 from .rom_collision import RomCollisionField
@@ -470,9 +471,16 @@ class PyBoyEnvironment(gym.Env):
         # seeded play is the only place they exist yet.
         self._rc_enabled = bool(config.get("reverse_curriculum_enabled", False))
         self._rc_interval = max(1, int(config.get("reverse_curriculum_interval", 512)))
-        self._rc_states = deque(
-            maxlen=max(1, int(config.get("reverse_curriculum_buffer_size", 16)))
-        )
+        # Linear (pre-v8) or log-spaced ring; see rc_ring.py.
+        self._rc_states = make_ring(config)
+        # A due ring slot that lands in a battle or script is deferred to
+        # the next clean step instead of dropped (v8 plan I1). Dropping it
+        # left 1024-5632-step gaps in v7's RC trajectories, worst in the
+        # battle- and dialogue-heavy segments RC exists to practise.
+        self._rc_slot_pending = False
+        # Priced trainer milestones (story_milestones type "trainer") count as
+        # reverse-curriculum fires too (v8 plan I2).
+        self._rc_milestone_rungs = bool(config.get("reverse_curriculum_milestone_rungs", False))
         self._rc_captured_flags_this_episode = set()
         self._rc_maps_seen_this_episode = set()
         if self._goexplore_enabled and self._goexplore_snapshot_dir:
@@ -562,11 +570,12 @@ class PyBoyEnvironment(gym.Env):
         steps, only while the agent has targets. Seeded episodes buffer too;
         the agent decides which of their captures it keeps."""
         if not (
-            self._rc_enabled
-            and self._goexplore_snapshot_dir
-            and self.steps % self._rc_interval == 0
-            and self.visit_archive.rc_targets()
+            self._rc_enabled and self._goexplore_snapshot_dir and self.visit_archive.rc_targets()
         ):
+            return
+        if self.steps % self._rc_interval == 0:
+            self._rc_slot_pending = True
+        if not self._rc_slot_pending:
             return
         env_vars = self._last_env_vars
         if not env_vars or not is_ram_state_valid(env_vars):
@@ -590,6 +599,7 @@ class PyBoyEnvironment(gym.Env):
                 },
             }
         )
+        self._rc_slot_pending = False
 
     def _maybe_capture_reverse_curriculum(self):
         """On a targeted rung's fire (checkpoint flag, or first entry into a
@@ -598,6 +608,8 @@ class PyBoyEnvironment(gym.Env):
         if not self._rc_enabled:
             return
         fired = [int(b) for b in self.reward_calculator.checkpoint_fires()]
+        if getattr(self, "_rc_milestone_rungs", False):
+            fired += [int(r) for r in self.reward_calculator.milestone_fires()]
         env_vars = self._last_env_vars
         if env_vars and is_ram_state_valid(env_vars):
             rung = map_rung_id(env_vars["map_bank"], env_vars["map_num"])
@@ -1197,6 +1209,7 @@ class PyBoyEnvironment(gym.Env):
         self._progress_capture_count_this_episode = 0
         self._precheckpoint_states.clear()
         self._rc_states.clear()
+        self._rc_slot_pending = False
         self._rc_captured_flags_this_episode = set()
         self._rc_maps_seen_this_episode = set()
         self._reset_run_frontier()

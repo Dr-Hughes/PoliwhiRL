@@ -36,10 +36,10 @@ from PoliwhiRL.environment.vec_env import _load_actions_file, write_actions_file
 from PoliwhiRL.environment.visit_archive import (
     VisitArchive,
     is_map_rung,
+    is_trainer_rung,
     map_rung_id,
     rung_label,
     trainer_rung_id,
-    rung_label,
 )
 from PoliwhiRL.environment.domain_reward_balancer import DomainRewardBalancer
 from PoliwhiRL.replay import VecPPOMemory
@@ -273,6 +273,16 @@ class VecPPOAgent:
             map_rung_id(m["map_bank"], m["map_num"])
             for m in config.get("story_milestones", []) or []
             if m.get("type") == "map"
+        }
+        # Priced trainer milestones (story_milestones type "trainer", e.g. the
+        # Falkner battle start, rung 524289) as reverse-curriculum rungs: their
+        # honest fires join the competence window and their rings the pool
+        # (v8 plan I2). Off by default.
+        self.rc_milestone_rungs = bool(config.get("reverse_curriculum_milestone_rungs", False))
+        self._milestone_trainer_rungs = {
+            trainer_rung_id(int(m["trainer_class"]))
+            for m in config.get("story_milestones", []) or []
+            if m.get("type") == "trainer"
         }
         self.rc_target_rate = float(config.get("reverse_curriculum_target_rate", 0.5))
         # Hysteresis: a rung ENTERS below target_rate but only LEAVES at
@@ -1030,8 +1040,16 @@ class VecPPOAgent:
             if (self.rollout_idx + 1) % 10 == 0:
                 self._plot_metrics()
 
+            # Best-goal checkpoint (v8 plan I4): saved the moment the honest
+            # goal score (stage-objective wins per goal_stop_reach_window
+            # honest episodes) beats its best, so the hand-over policy is the
+            # one that won most, not whatever the tail drifted to.
+            _gs = getattr(self, "_goal_stop_monitor", None)
+            best_goal_now = bool(_gs is not None and _gs.take_best_goal())
+            if best_goal_now:
+                self._write_best_goal = True
             if (
-                (self.rollout_idx + 1) % self.checkpoint_frequency == 0
+                ((self.rollout_idx + 1) % self.checkpoint_frequency == 0 or best_goal_now)
                 and self.config.get("save_checkpoint", True)
                 and self.config.get("checkpoint") is not None
             ):
@@ -1197,6 +1215,11 @@ class VecPPOAgent:
                     fired_flags |= {
                         map_rung_id(m[0], m[1]) for m in (info.get("visited_maps") or [])
                     }
+                    fired_flags |= {
+                        int(m[0])
+                        for m in (info.get("milestone_fire_steps") or [])
+                        if is_trainer_rung(int(m[0]))
+                    }
                     rc_job = None
                     if job is not None:
                         flag, rank = env_rc_job[i]
@@ -1211,6 +1234,7 @@ class VecPPOAgent:
                         self._record_honest_checkpoints(
                             info.get("flag_fire_steps") or [],
                             info.get("visited_maps") or [],
+                            info.get("milestone_fire_steps") or [],
                         )
                     # Milestone ledger (see get_milestone_state) — backs the
                     # discovery log AND the milestone re-fire depletion the
@@ -1339,6 +1363,10 @@ class VecPPOAgent:
                         )
                     self.episode_data.setdefault("episode_top3_levels", []).append(
                         list(event_counts.get("top3_levels", []))
+                    )
+                    # Per-battle records (battle_ledger.py; v8 plan M1).
+                    self.episode_data.setdefault("episode_battles", []).append(
+                        list(event_counts.get("battles", []))
                     )
                     # Settle-stepping health (see vec_env terminal_info).
                     for key in ("step_frames", "capped_steps", "auto_frames"):
@@ -1570,10 +1598,12 @@ class VecPPOAgent:
 
     # ---------- honest competence + reverse curriculum ----------
 
-    def _record_honest_checkpoints(self, flag_fire_steps, visited_maps=None):
+    def _record_honest_checkpoints(self, flag_fire_steps, visited_maps=None, milestone_fires=()):
         """Append one HONEST episode's durable-checkpoint fires (and, for
         frontier rungs, the maps it entered) to the rolling competence
-        window."""
+        window. With reverse_curriculum_milestone_rungs, priced trainer
+        milestone fires count as checkpoint fires too, so the weak-rung
+        selection can pick them."""
         if getattr(self, "_honest_checkpoint_history", None) is None:
             return
         if visited_maps is not None and hasattr(self, "_honest_map_history"):
@@ -1583,6 +1613,11 @@ class VecPPOAgent:
             flag = canonical_checkpoint(flag)
             if is_recordable_checkpoint(flag) and flag not in fired:
                 fired[flag] = int(step)
+        if getattr(self, "rc_milestone_rungs", False):
+            for rung, step in milestone_fires:
+                rung = int(rung)
+                if rung in self._milestone_trainer_rungs and rung not in fired:
+                    fired[rung] = int(step)
         self._honest_checkpoint_history.append(set(fired))
         for flag, step in fired.items():
             steps = self._honest_fire_steps.setdefault(flag, deque(maxlen=self.competence_window))
@@ -3350,6 +3385,11 @@ class VecPPOAgent:
                 # Runtime
                 "num_envs": int(self.num_envs),
                 "episode_length": _cfg.get("episode_length"),
+                # Reverse-curriculum ring, for the report's RC-ring health
+                # section (v8 plan M5): rank distances are judged against it.
+                "reverse_curriculum_ring": _cfg.get("reverse_curriculum_ring", "linear"),
+                "reverse_curriculum_interval": _cfg.get("reverse_curriculum_interval", 512),
+                "reverse_curriculum_horizon": _cfg.get("reverse_curriculum_horizon"),
                 # Provenance (see the best-effort computation above).
                 "git_rev": _git_rev,
                 "config_sha256": _config_sha256,
@@ -3437,6 +3477,19 @@ class VecPPOAgent:
             os.makedirs(best_path, exist_ok=True)
             self.model.save(best_path)
             torch.save(info, f"{best_path}/info.pth")
+
+        if getattr(self, "_write_best_goal", False):
+            goal_path = os.path.join(path, "best_goal")
+            os.makedirs(goal_path, exist_ok=True)
+            self.model.save(goal_path)
+            torch.save(info, f"{goal_path}/info.pth")
+            self._write_best_goal = False
+            print(
+                f"[goal-stop] best_goal checkpoint @ rollout {self.total_rollouts}: "
+                f"{self._goal_stop_monitor.goal_score()} honest wins in the last "
+                f"{self._goal_stop_monitor.reach_window} honest episodes",
+                flush=True,
+            )
 
     def _should_update_best(self):
         """Decide whether the current policy beats the stored best, updating

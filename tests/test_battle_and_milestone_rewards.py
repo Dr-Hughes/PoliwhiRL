@@ -908,6 +908,7 @@ class TestEpisodeEventCounts(unittest.TestCase):
                 "lead_level_gains": 0,
                 "nonlead_level_gains": 0,
                 "top3_levels": [],
+                "battles": [],
             },
         )
 
