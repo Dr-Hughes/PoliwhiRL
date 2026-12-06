@@ -1,0 +1,50 @@
+{
+    "extends": "pre_falkner_v8.json",
+    "output_base_dir": "./Training Outputs/post_falkner_v8/",
+
+    "load_checkpoint": "",
+    "warm_start_from": "./Training Outputs/pre_falkner_v8/Checkpoints",
+    "warm_start_archive": "./Training Outputs/pre_falkner_v8/Checkpoints/info.pth",
+    "warm_start_reset_value_head": false,
+    "warm_start_curriculum": false,
+
+    "state_path": "./emu_files/states/post_falkner.state",
+    "probe_state_path": "./emu_files/states/start.state",
+
+    "num_rollouts": 8000,
+    "goal_stop_enabled": false,
+    "rc_seed_manifests": [],
+
+    "goexplore_probe_fraction": 0.25,
+    "goexplore_seed_fraction": 0.6,
+
+    "story_milestones": [
+        {"type": "trainer", "trainer_class": 1, "label": "Battled Falkner", "reward": 5},
+        {"type": "trainer", "trainer_class": 3, "label": "Battled Bugsy", "reward": 5}
+    ],
+
+    "continuation_probe_enabled": true,
+    "continuation_probe_state_path": "./emu_files/states/post_falkner.state",
+    "continuation_probe_frequency": 800,
+    "continuation_probe_episodes": 4,
+    "continuation_probe_episode_length": 32768,
+    "continuation_probe_goals": [
+        {"type": "flag", "flag_num": 45, "label": "Got Togepi Egg From Elm's Aide"},
+        {"type": "map", "map_bank": 10, "map_num": 13, "label": "Reached Route 32 Pokémon Centre"},
+        {"type": "map", "map_bank": 3, "map_num": 37, "label": "Reached Union Cave"},
+        {"type": "map", "map_bank": 8, "map_num": 6, "label": "Reached Route 33"},
+        {"type": "map", "map_bank": 8, "map_num": 7, "label": "Reached Azalea Town"},
+        {"type": "map", "map_bank": 8, "map_num": 4, "label": "Entered Kurt's House"},
+        {"type": "map", "map_bank": 3, "map_num": 40, "label": "Entered Slowpoke Well"},
+        {"type": "map", "map_bank": 3, "map_num": 41, "label": "Reached Slowpoke Well B2F"},
+        {"type": "flag", "flag_num": 43, "label": "Cleared Slowpoke Well"},
+        {"type": "map", "map_bank": 8, "map_num": 5, "label": "Entered Azalea Gym"},
+        {"type": "trainer", "trainer_class": 3, "label": "Battled Bugsy"},
+        {"type": "flag", "flag_num": 1214, "label": "Beat Bugsy (Gym 2)"},
+        {"type": "map", "map_bank": 3, "map_num": 52, "label": "Entered Ilex Forest"},
+        {"type": "flag", "flag_num": 41, "label": "Herded Farfetch'd"},
+        {"type": "flag", "flag_num": 16, "label": "Got HM01 Cut"},
+        {"type": "map", "map_bank": 11, "map_num": 1, "label": "Reached Route 34"},
+        {"type": "map", "map_bank": 11, "map_num": 2, "label": "Reached Goldenrod City"}
+    ]
+}

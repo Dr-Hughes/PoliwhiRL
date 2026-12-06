@@ -168,6 +168,23 @@ class TestBehaviourTracker(unittest.TestCase):
         self.assertEqual(c["mart_menu_steps"], 1)
         self.assertEqual(c["first_mart_visit_step"], 2)
 
+    def test_map_first_steps_and_end_state(self):
+        t = BehaviourTracker()
+        t.observe(_ev(map_bank=26, map_num=3))
+        t.observe(_ev(map_bank=26, map_num=4))
+        t.observe(_ev(map_bank=26, map_num=3))
+        t.observe(_ev(map_bank=26, map_num=5, hp=0.4, bt=1))
+        t.observe(_ev(map_bank=26, map_num=5, hp=0.3))
+        c = t.export()
+        self.assertEqual(c["map_first_steps"], {"26:3": 1, "26:4": 2, "26:5": 4})
+        self.assertEqual(c["maps_entered"], 3)
+        self.assertEqual(c["last_new_map_step"], 4)
+        self.assertAlmostEqual(c["hp_end"], 0.3)
+        self.assertEqual(c["in_battle_end"], 0)
+        # The export is a copy: later frames do not change it.
+        t.observe(_ev(map_bank=8, map_num=7))
+        self.assertNotIn("8:7", c["map_first_steps"])
+
     def test_first_catch_and_heal_from_running_counts(self):
         t = BehaviourTracker()
         t.observe(_ev(), catches=0, heals=0)

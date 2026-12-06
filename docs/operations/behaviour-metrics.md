@@ -122,6 +122,23 @@ rates.
 | `walk_presses` | Direction presses while free to walk | Movement volume |
 | `final_stagnation_clock` | Stagnation clock at end (1.0 means a stagnation stop) | Why it stopped |
 
+## End state
+
+How an episode stopped, for stall analysis (`tools/funnel_report.py` groups these by the last
+story rung reached).
+
+| Metric | Definition | Read it as |
+|---|---|---|
+| `hp_end`, `pp_end` | Party HP / PP fraction on the last step | Stopped hurt or out of moves |
+| `lead_attack_pp_end` | Lead's damaging-move PP fraction on the last step | 0 means the lead cannot attack |
+| `able_end` | Share of a full party (6) able to fight on the last step | Depth left |
+| `in_battle_end` | 1 if the episode ended inside a battle | Stalled in a fight |
+| `maps_entered` | Distinct maps entered (from the first-entry log) | Cross-check of `unique_maps` |
+| `last_new_map_step`, `steps_since_new_map` | Step of the last first entry into a map / steps after it | Length of the final stall. Close to the stagnation window means it wandered known ground until cut off |
+
+`map_first_steps` (a dict, not a column) holds the step of the first entry into each map,
+keyed `"bank:num"`. It places each episode on the story ladder.
+
 ## First occurrence
 
 `first_<event>_step` is the step of the first occurrence, or -1 if it never happened. The tool

@@ -178,6 +178,19 @@ CATALOGUE = (
         ],
     ),
     (
+        "End state",
+        [
+            "hp_end",
+            "pp_end",
+            "lead_attack_pp_end",
+            "able_end",
+            "in_battle_end",
+            "maps_entered",
+            "last_new_map_step",
+            "steps_since_new_map",
+        ],
+    ),
+    (
         "First occurrence (step; -1 = never)",
         [
             "first_battle_step",
@@ -301,6 +314,8 @@ def build_rows(info):
             for k, v in beh.items():
                 if k == "steps":
                     continue  # episode_lengths is the canonical step count
+                if isinstance(v, (dict, list, tuple)):
+                    continue  # map_first_steps: read by tools/funnel_report.py
                 row[k] = _num(v)
 
     if "episode_reward_sources" in ed:
@@ -314,6 +329,8 @@ def build_rows(info):
         if row.get("exp_gained") is not None and steps:
             row["exp_per_1k_steps"] = 1000.0 * row["exp_gained"] / steps
         row["catch_per_ball"] = _ratio(row.get("catches"), row.get("balls_thrown"))
+        if row.get("last_new_map_step") is not None and steps:
+            row["steps_since_new_map"] = steps - row["last_new_map_step"]
         if row.get("battle_steps") is not None and steps:
             row["battle_time_share"] = row["battle_steps"] / steps
         if row.get("low_hp_overworld_steps") is not None and row.get("overworld_steps"):

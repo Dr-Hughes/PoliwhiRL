@@ -9,6 +9,7 @@ Written 2026-12-06 from the `pre_falkner_v7` result. Branch: `v7-falkner-split`
 | [02-implementation.md](02-implementation.md) | The work items, their design, and the ones deliberately dropped |
 | [03-testing.md](03-testing.md) | How each item is tested: unit, emulator, smoke run, full run |
 | [04-progress-log.md](04-progress-log.md) | Dated log of what was done, what was measured, and what changed in the plan |
+| [05-post-falkner-run.md](05-post-falkner-run.md) | The follow-on run: post-Falkner start, Slowpoke Well and beyond, stall instrumentation |
 
 ## Where we start
 

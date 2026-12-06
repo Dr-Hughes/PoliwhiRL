@@ -143,6 +143,19 @@ This tool joins the agent's per-episode series, the battle ledger, the behaviour
 trends by category and writes the table with `--csv` or `--json`. The metric definitions are in
 [`behaviour-metrics.md`](behaviour-metrics.md).
 
+## `tools/funnel_report.py` — story funnel and stall report (2026-12-06)
+
+This tool places every episode on a story ladder: flag fires, first entries into maps (from the
+behaviour tracker's `map_first_steps`) and priced trainer battles. It prints:
+
+- reach rate, conversion and median leg steps per rung;
+- reach rates over episode buckets;
+- episodes grouped by the last rung they reached, with why, where and in what state they ended.
+
+`--config` takes the ladder from a stage config's probe goals. Honest episodes are the default;
+`--seeded` and `--all` change that. Rungs the start state already has are marked `pre-set`. How to
+read the stall groups is in `docs/plans/v8-gym-funnel/05-post-falkner-run.md`.
+
 ## `tools/segment_eval.py` — measure a checkpoint on one segment (2026-12-06)
 
 Runs a checkpoint from one or more save states in parallel CPU processes, with no gradient. Actions

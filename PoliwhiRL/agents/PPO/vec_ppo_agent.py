@@ -3601,7 +3601,7 @@ class VecPPOAgent:
             key = tuple(k) if isinstance(k, list) else k
             self._frontier_yield[key] = deque((bool(x) for x in v), maxlen=window)
 
-    def warm_start(self, path, reset_value_head=True, archive_path=None):
+    def warm_start(self, path, reset_value_head=True, archive_path=None, restore_curriculum=True):
         """Start a FRESH run (episode 0, new optimiser, empty metrics and
         snapshot pool) from another run's policy weights. Used when the
         reward economy changes too much for a resume: the policy's
@@ -3637,7 +3637,15 @@ class VecPPOAgent:
             # Seeding the honest-competence window from the source run means
             # checkpoint prices and reverse-curriculum targets are right from
             # the first rollout instead of after competence_min_episodes.
-            self._restore_curriculum_state(info.get("curriculum_state") or {})
+            # Skip it (warm_start_curriculum false) when the new run starts
+            # from a different true start: flags already set in that state
+            # never fire again, so the source run's targets would sit in
+            # rc_targets with a falling rate and pull seeds back behind the
+            # new start.
+            if restore_curriculum:
+                self._restore_curriculum_state(info.get("curriculum_state") or {})
+            else:
+                print("[VecPPOAgent] Warm start: curriculum state not carried", flush=True)
 
     def load_model(self, path):
         try:

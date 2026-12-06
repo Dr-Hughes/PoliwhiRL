@@ -85,6 +85,7 @@ def setup_and_train_PPO(config):
             config["warm_start_from"],
             reset_value_head=bool(config.get("warm_start_reset_value_head", True)),
             archive_path=config.get("warm_start_archive") or None,
+            restore_curriculum=bool(config.get("warm_start_curriculum", True)),
         )
 
     agent.train_agent()

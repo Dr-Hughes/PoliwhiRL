@@ -13,8 +13,10 @@ counter needs no agent change). ``tools/behaviour_metrics.py`` turns it, and
 the older per-episode series, into a table; definitions are in
 ``docs/operations/behaviour-metrics.md``.
 
-Every counter is a plain int or float. "first_*_step" counters are -1 when
-the event did not happen.
+Every counter is a plain int or float, except ``map_first_steps``: a dict
+{"bank:num": step of first entry} used by ``tools/funnel_report.py`` to place
+each episode on the story ladder and find where it stalled. "first_*_step"
+counters are -1 when the event did not happen.
 """
 
 from PoliwhiRL.environment.RAM import BATTLE_MOVE_FIELDS, EGG_SPECIES, PARTY_SLOT_FIELDS
@@ -134,6 +136,15 @@ class BehaviourTracker:
             "balls_end": 0,
             "heal_items_start": -1,
             "heal_items_end": 0,
+            # end state and stall timing (where and how an episode stopped)
+            "hp_end": 0.0,
+            "pp_end": 0.0,
+            "lead_attack_pp_end": 0.0,
+            "able_end": 0.0,
+            "in_battle_end": 0,
+            "last_new_map_step": 0,
+            "maps_entered": 0,
+            "map_first_steps": {},
         }
         for k in _FIRSTS:
             self.c[f"first_{k}_step"] = -1
@@ -181,6 +192,23 @@ class BehaviourTracker:
         if levels:
             c["max_level_end"] = max(levels)
             c["sum_levels_end"] = sum(levels)
+
+        mk = f"{map_key[0]}:{map_key[1]}"
+        if mk not in c["map_first_steps"]:
+            c["map_first_steps"][mk] = c["steps"]
+            c["maps_entered"] += 1
+            c["last_new_map_step"] = c["steps"]
+
+        # party_resources is (hp, pp, lead hp, lead attack pp, able); read
+        # defensively so a shorter tuple can never crash an env worker.
+        def _res(i):
+            return float(res[i]) if len(res) > i else 0.0
+
+        c["hp_end"] = _res(0)
+        c["pp_end"] = _res(1)
+        c["lead_attack_pp_end"] = _res(3)
+        c["able_end"] = _res(4)
+        c["in_battle_end"] = int(bool(bt))
 
         in_shop = map_key in SHOP_MAPS
         if in_shop:
@@ -314,4 +342,6 @@ class BehaviourTracker:
         return active, fainted, best
 
     def export(self):
-        return dict(self.c)
+        out = dict(self.c)
+        out["map_first_steps"] = dict(self.c["map_first_steps"])
+        return out
