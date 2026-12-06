@@ -154,7 +154,16 @@ CATALOGUE = (
     ),
     (
         "Money & items",
-        ["money_end", "money_gained", "money_spent", "money_lost_whiteout", "key_items_end"],
+        [
+            "money_end",
+            "money_gained",
+            "money_spent",
+            "money_lost_whiteout",
+            "mart_visits",
+            "mart_steps",
+            "mart_menu_steps",
+            "key_items_end",
+        ],
     ),
     (
         "Time use",
@@ -184,6 +193,7 @@ CATALOGUE = (
             "first_ball_thrown_step",
             "first_heal_item_used_step",
             "first_money_spent_step",
+            "first_mart_visit_step",
         ],
     ),
 )

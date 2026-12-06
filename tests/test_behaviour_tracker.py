@@ -33,6 +33,7 @@ def _ev(
     hp=1.0,
     block=None,
     map_num=3,
+    map_bank=24,
     script=False,
     menu=0,
 ):
@@ -46,7 +47,7 @@ def _ev(
         "pokeball_count": balls,
         "heal_item_count": heal,
         "battle_block": block if block is not None else _block([(False, False)] * len(levels)),
-        "map_bank": 24,
+        "map_bank": map_bank,
         "map_num": map_num,
         "menu_state": (menu, 0, 0, 0, 0),
         "script_active": script,
@@ -153,6 +154,19 @@ class TestBehaviourTracker(unittest.TestCase):
         self.assertEqual(c["low_hp_overworld_steps"], 1)
         self.assertEqual(c["map_changes"], 1)
         self.assertAlmostEqual(c["min_party_hp_frac"], 0.1)
+
+    def test_mart_visits_steps_and_menu(self):
+        t = BehaviourTracker()
+        t.observe(_ev(map_bank=26, map_num=3))  # Cherrygrove City
+        t.observe(_ev(map_bank=26, map_num=4))  # Cherrygrove Mart: a visit
+        t.observe(_ev(map_bank=26, map_num=4, menu=1))  # clerk's menu open
+        t.observe(_ev(map_bank=26, map_num=3))
+        t.observe(_ev(map_bank=26, map_num=5))  # Pokémon Center: not a shop
+        c = t.export()
+        self.assertEqual(c["mart_visits"], 1)
+        self.assertEqual(c["mart_steps"], 2)
+        self.assertEqual(c["mart_menu_steps"], 1)
+        self.assertEqual(c["first_mart_visit_step"], 2)
 
     def test_first_catch_and_heal_from_running_counts(self):
         t = BehaviourTracker()

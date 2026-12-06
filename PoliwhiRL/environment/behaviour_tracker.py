@@ -33,6 +33,43 @@ _FIRSTS = (
     "ball_thrown",
     "heal_item_used",
     "switch",
+    "mart_visit",
+)
+
+# Shop maps (map_bank, map_num), from tools/rom_maps/output/index.csv: every
+# *_MART and the department-store sales floors (elevators and roofs left
+# out). Diagnostics only: whether the agent walks into a shop and opens the
+# clerk's menu, beside money_spent which says whether it buys.
+SHOP_MAPS = frozenset(
+    {
+        (1, 8),
+        (3, 48),
+        (3, 55),
+        (4, 6),
+        (5, 5),
+        (7, 7),
+        (8, 3),
+        (10, 6),
+        (11, 11),
+        (11, 12),
+        (11, 13),
+        (11, 14),
+        (11, 15),
+        (11, 16),
+        (12, 9),
+        (14, 5),
+        (17, 6),
+        (18, 10),
+        (21, 5),
+        (21, 6),
+        (21, 7),
+        (21, 8),
+        (21, 9),
+        (21, 10),
+        (23, 8),
+        (25, 5),
+        (26, 4),
+    }
 )
 
 LOW_HP_FRACTION = 0.25
@@ -54,6 +91,9 @@ class BehaviourTracker:
             "menu_steps": 0,
             "low_hp_overworld_steps": 0,
             "map_changes": 0,
+            "mart_visits": 0,
+            "mart_steps": 0,
+            "mart_menu_steps": 0,
             # party and progression
             "exp_gained": 0,
             "level_ups": 0,
@@ -142,6 +182,12 @@ class BehaviourTracker:
             c["max_level_end"] = max(levels)
             c["sum_levels_end"] = sum(levels)
 
+        in_shop = map_key in SHOP_MAPS
+        if in_shop:
+            c["mart_steps"] += 1
+            if menu and float(menu[0]) > 0:
+                c["mart_menu_steps"] += 1
+
         # Time split.
         if bt:
             c["battle_steps"] += 1
@@ -165,6 +211,9 @@ class BehaviourTracker:
         if p is not None:
             if map_key != p["map"]:
                 c["map_changes"] += 1
+                if in_shop:
+                    c["mart_visits"] += 1
+                    self._first("mart_visit")
             if bt and not p["bt"]:
                 c["battles_wild" if bt == 1 else "battles_trainer"] += 1
                 self._first("battle")

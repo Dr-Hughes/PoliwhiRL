@@ -109,6 +109,8 @@ rates.
 | `money_gained` | Sum of increases (trainer prize money, items sold) | Earnings |
 | `money_spent` | Sum of decreases, excluding whiteouts | Shopping |
 | `money_lost_whiteout` | Decreases on whiteout steps | Cost of losing |
+| `mart_visits`, `mart_steps` | Entries into a shop map (`SHOP_MAPS`: every Mart and department-store sales floor) / steps spent in one | Whether it goes shopping at all |
+| `mart_menu_steps` | Steps in a shop with a menu cursor on screen | Whether it opens the clerk's menu. Visits with no menu steps and no `money_spent` mean it walks in and out |
 | `key_items_end` | Key items at end | Key-item progress |
 
 ## Time use
@@ -125,7 +127,7 @@ rates.
 `first_<event>_step` is the step of the first occurrence, or -1 if it never happened. The tool
 prints the share of episodes where it happened and the mean step when it did. The events are
 `battle`, `trainer_battle`, `level_up`, `catch`, `faint`, `whiteout`, `heal`, `party_grew`,
-`evolution`, `switch`, `ball_thrown`, `heal_item_used`, `money_spent`. Falling first-steps over a
+`evolution`, `switch`, `ball_thrown`, `heal_item_used`, `money_spent`, `mart_visit`. Falling first-steps over a
 run means the agent does the same thing sooner. That is learning even when totals are flat.
 
 ## Reward sources

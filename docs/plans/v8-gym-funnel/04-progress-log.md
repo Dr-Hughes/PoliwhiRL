@@ -215,3 +215,30 @@ measured. Plan changes are recorded here, not silently edited into 01–03.
   catches, and wild battles are the cheap experience source. If wild KO and catch rates are still
   about 0 by rollout ~1500, consider a v9 change that makes wild fights pay. Candidates:
   first-KO-per-species novelty, or experience-based reward. Both must be farm-safe.
+
+## 2026-12-06 — rollout ~2000 checks (run untouched)
+
+- Sleep gap: the host idled in dark-wake for 1 h 34 m between rollouts 1599 and 1600 (overall).
+  The run is now held awake with `caffeinate -i -w <pid>`. Nothing was lost.
+- **Decision at the rollout-1500 point: no v9 wild-fight reward.** Wild KOs went 0 → 2.3 per
+  episode, experience 28 → 348, catches 0 → 0.12, voluntary switches 0 → 0.5, all without a
+  new reward.
+- **First honest Falkner win:** episode 249, flag 1213 at step 41,164, 14/14 trainer battles
+  won. The lead was level 16 and the party was a single Pokémon. Eight more honest episodes got
+  Flash (flag 20, Sprout Tower) with a level-15 lead.
+- Three checks:
+  1. **`se_move_available_steps` is live.** It was 0 early because the starter is Cyndaquil, with
+     only Tackle (Normal) until Ember at level 12. On `in_wild_battle_route_13.state` the block
+     reads neutral for Tackle against Normal/Flying, which is correct. In the Sprout Tower
+     episodes it is 77–1,883 steps, and it is non-zero in 31 episodes.
+  2. **The apparent coverage dip was a bucket-boundary artefact.** With the newer checkpoint the
+     last honest bucket is 32.6 maps (median 38), against 25.6 before it, and more episodes end
+     past flag 66 (53%).
+  3. **Shops:** it walks into Marts all the time: Cherrygrove Mart in 162 of 209 honest episodes,
+     Violet Mart in 64. It has never bought anything (`money_spent` = 0). Buying earns nothing:
+     the resource potential covers party HP and PP only, so held items are invisible to the
+     reward. Added `mart_visits`, `mart_steps` and `mart_menu_steps` to the behaviour tracker
+     (they take effect from the next launch) to tell "never opens the clerk's menu" apart from
+     "opens it and backs out".
+- Goal stop is armed (v7 settings: 8 of the last 10 Falkner battles won with at least 20 in
+  total, and at least 5 reaches in the last 100), so the run may end before rollout 4000.
