@@ -889,6 +889,9 @@ class TestEpisodeEventCounts(unittest.TestCase):
         rw = Rewards(_base_config())
         rw.calculate_reward(_env_vars(battle_type=0), "")
         counts = rw.get_episode_event_counts()
+        behaviour = counts.pop("behaviour")
+        self.assertEqual(behaviour["steps"], 1)
+        self.assertEqual(behaviour["exp_gained"], 0)
         self.assertEqual(
             counts,
             {

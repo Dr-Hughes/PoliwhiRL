@@ -1371,6 +1371,10 @@ class VecPPOAgent:
                     self.episode_data.setdefault("episode_battles", []).append(
                         list(event_counts.get("battles", []))
                     )
+                    # Per-episode behaviour counters (behaviour_tracker.py).
+                    self.episode_data.setdefault("episode_behaviour", []).append(
+                        dict(event_counts.get("behaviour", {}))
+                    )
                     # Settle-stepping health (see vec_env terminal_info).
                     for key in ("step_frames", "capped_steps", "auto_frames"):
                         self.episode_data.setdefault(f"episode_{key}", []).append(

@@ -108,6 +108,7 @@ from .goals import GoalsManager
 from .visit_archive import VisitArchive, map_rung_id, trainer_rung_id
 from .domain_reward_balancer import DomainRewardBalancer, discovery_domain
 from .battle_ledger import BattleLedger
+from .behaviour_tracker import BehaviourTracker
 
 _VALID_BATTLE_TYPES = (0, 1, 2)
 _VALID_PLAYER_STATES = (0, 1, 2, 4)
@@ -1039,12 +1040,16 @@ class Rewards:
             "nonlead_level_gains": self._episode_nonlead_level_gains,
             "top3_levels": list(self._episode_top3_levels),
             "battles": self._battle_ledger.export(),
+            "behaviour": self._behaviour.export(),
         }
 
     def _reset_episode_diagnostics(self):
         if getattr(self, "_battle_ledger", None) is None:
             self._battle_ledger = BattleLedger()
         self._battle_ledger.reset()
+        if getattr(self, "_behaviour", None) is None:
+            self._behaviour = BehaviourTracker()
+        self._behaviour.reset()
         self._episode_heals = 0
         self._episode_wall_bumps = 0
         self._episode_walk_presses = 0
@@ -1131,6 +1136,12 @@ class Rewards:
             r_rpot = self._resource_potential_shaping(env_vars)
             self._track_episode_diagnostics(env_vars, button_press)
             self._battle_ledger.observe(env_vars, self._episode_catches)
+            self._behaviour.observe(
+                env_vars,
+                whiteout=bool(self._whiteout_this_step),
+                catches=self._episode_catches,
+                heals=self._episode_heals,
+            )
             progressed = (
                 r_flag > 0
                 or r_event > 0

@@ -782,6 +782,12 @@ class RAMManagement:
             "party_resources": self.get_party_resources(),
             "battle_identity": self.get_battle_identity(),
             "battle_block": self.get_battle_block(),
+            # Diagnostics only (BehaviourTracker): not in the observation.
+            "party_species": tuple(
+                int(self.get_memory_value(self.party_species + i))
+                for i in range(min(int(self.get_memory_value(self.num_pokemon_in_party)), 6))
+            ),
+            "heal_item_count": self._heal_item_count(),
             "menu_state": self.get_menu_state(),
             "npc_objects": (npc := self.get_npc_objects()),
             "npc_tiles": tuple((x, y) for x, y, _m in npc),

@@ -136,6 +136,13 @@ graph are the other documented-not-yet-implemented items
   carried over from prior reconnaissance; only the docstring (`:8-14`) and the
   legend (`:217-219`) were re-read in this pass.
 
+## `tools/behaviour_metrics.py` — per-episode behaviour table (2026-12-06)
+
+This tool joins the agent's per-episode series, the battle ledger, the behaviour tracker
+(`episode_behaviour`) and the reward sources into one row per episode. It prints honest bucket
+trends by category and writes the table with `--csv` or `--json`. The metric definitions are in
+[`behaviour-metrics.md`](behaviour-metrics.md).
+
 ## `tools/segment_eval.py` — measure a checkpoint on one segment (2026-12-06)
 
 Runs a checkpoint from one or more save states in parallel CPU processes, with no gradient. Actions
