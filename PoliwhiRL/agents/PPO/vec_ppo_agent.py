@@ -3903,6 +3903,13 @@ class VecPPOAgent:
                 }
                 for key, value in loaded_episode_data.items():
                     if key not in fresh:
+                        # Series created lazily with setdefault (battles,
+                        # behaviour, whiteouts, heals, level gains, ...)
+                        # are not in the template above. Dropping them here
+                        # silently erased their whole history on every
+                        # resume (found 2026-12-06: episode_battles went
+                        # 66 -> 1). Keep them as they are.
+                        fresh[key] = value
                         continue
                     if key in _deque_maxlens:
                         # ALWAYS rebuild with THIS stage's configured

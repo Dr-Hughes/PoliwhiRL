@@ -165,6 +165,28 @@ class TestLoadModelWindowRebuild(unittest.TestCase):
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_lazily_created_episode_series_survive_reload(self):
+        # Series appended with setdefault (not in load_model's template) used
+        # to be dropped on every resume, erasing their history (2026-12-06).
+        import tempfile
+        import shutil
+
+        temp_dir = tempfile.mkdtemp()
+        try:
+            original = self._make_agent(best_success_window=5)
+            original.episode_data["episode_battles"] = [[{"outcome": "ko"}], []]
+            original.episode_data["episode_behaviour"] = [{"exp_gained": 7}, {"exp_gained": 9}]
+            original.episode_data["episode_whiteouts"] = [0, 1]
+            original.save_model(temp_dir)
+
+            loaded = self._make_agent(best_success_window=5)
+            loaded.load_model(temp_dir)
+            self.assertEqual(loaded.episode_data["episode_battles"], [[{"outcome": "ko"}], []])
+            self.assertEqual(loaded.episode_data["episode_behaviour"][1]["exp_gained"], 9)
+            self.assertEqual(loaded.episode_data["episode_whiteouts"], [0, 1])
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
     def test_frontier_pool_and_checkpoint_recordings_survive_reload(self):
         import os
         import tempfile
