@@ -166,3 +166,18 @@ measured. Plan changes are recorded here, not silently edited into 01–03.
 - The first 50 rollouts are healthy: entropy 1.95 → 1.82, KL ≤ 0.012, clip ≤ 3.4%, and the first
   honest "Talked To Mom" at 258 steps.
 - Judge with `tools/training_health_report.py --funnel` and the criteria in 01-measurement.md.
+
+## 2026-12-06 — Behaviour metrics added; run resumed at rollout 500
+
+- Commit `750c537`: `behaviour_tracker.py` → `episode_behaviour`, `tools/behaviour_metrics.py`, and
+  `docs/operations/behaviour-metrics.md` (every metric, definition, source).
+- The run was stopped right after the rollout-500 save and resumed on the new code with
+  `--add_rollouts 3500`, so the total stays 4000. `--add_rollouts` counts per session; a bare resume
+  would have run 4000 more. The domain balancer state carried over. The old log is
+  `train_part1.log`. `episode_behaviour` starts at episode 65; the tool aligns it from the end.
+- Behaviour read at rollout 327, from existing series, honest episodes:
+  - wild flee rate 0.97 → 0.99 across buckets, 1.2% of wild battles KO'd, 0 catches;
+  - no level gains, and `top2_level` 0 (single-Pokémon party);
+  - in the last buckets `top1_level` fell 5 → 2.5 and `pokedex_owned` 1 → 0.5: some honest
+    episodes now stall before getting a starter (deepest flag 26/1735, Route 29 stalls).
+  - Watch both at the next check.
