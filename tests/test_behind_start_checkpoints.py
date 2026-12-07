@@ -100,3 +100,15 @@ def test_reset_seeded_provenance_keeps_cells_and_honest_counts():
     assert va.map_counts(seeded=True) == {}
     assert va.map_counts(seeded=False) == {(10, 7): 3}
     assert va.n_cells_seen() == 1
+
+
+def test_baseline_seeded_by_burst_detector_still_sets_depth():
+    """In the env the burst detector sees the flags first; the depth must
+    still be computed (the first post-Falkner launch missed this)."""
+    ranks = {"20": 0, "1213": 1}
+    rw = Rewards(_cfg(checkpoint_story_rank=ranks, corrupt_flag_burst=3))
+    start = _set(np.zeros(256, dtype=np.uint8), 1213)
+    assert rw._flag_burst_detected(start) is False
+    rw._global_flag_progress_bonus(start)
+    assert rw._global_flag_progress_bonus(_set(start, 20)) == 0.0
+    assert [f for f, _ in rw.behind_flag_fire_step_log] == [20]

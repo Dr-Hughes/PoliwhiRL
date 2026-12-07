@@ -1714,7 +1714,7 @@ class Rewards:
         if self.corrupt_flag_burst <= 0:
             return False
         if self._flag_table_initial is None:
-            self._flag_table_initial = bytes(story_flags)
+            self._seed_flag_baseline(story_flags)
             return False
         fresh = 0
         for flag_num, _name in DERIVED_FLAG_TABLE:
@@ -1765,6 +1765,20 @@ class Rewards:
         self._talk_reward_paid_this_episode += paid
         return paid
 
+    def _seed_flag_baseline(self, story_flags):
+        """Snapshot the episode-start flag bytes (whichever caller sees the
+        flags first: the burst detector runs before the progress bonus) and
+        the start's story depth for _is_behind_start."""
+        self._flag_table_initial = bytes(story_flags)
+        self._start_story_depth = max(
+            (
+                rank
+                for flag, rank in self.checkpoint_story_rank.items()
+                if (self._flag_table_initial[flag // 8] >> (flag % 8)) & 1
+            ),
+            default=-1,
+        )
+
     def _is_behind_start(self, flag_num):
         """A checkpoint first reached (in the source run) before the deepest
         flag this episode started with: see checkpoint_story_rank."""
@@ -1789,15 +1803,7 @@ class Rewards:
         this method actually runs, gym_env is already fully loaded.
         """
         if self._flag_table_initial is None:
-            self._flag_table_initial = bytes(story_flags)
-            self._start_story_depth = max(
-                (
-                    rank
-                    for flag, rank in self.checkpoint_story_rank.items()
-                    if (self._flag_table_initial[flag // 8] >> (flag % 8)) & 1
-                ),
-                default=-1,
-            )
+            self._seed_flag_baseline(story_flags)
 
         total = 0.0
         self._last_checkpoint_progress_reward = 0.0

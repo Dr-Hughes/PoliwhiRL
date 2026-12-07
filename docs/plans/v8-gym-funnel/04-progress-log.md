@@ -313,3 +313,17 @@ Fixes (general, no per-area tuning):
    and honest counts stay.
 
 Restarted from scratch (same warm start) on 2026-12-07.
+
+## 2026-12-07 — attempt 2 rollout-400: behind-start rule was inert; fixed, restarted
+
+Attempt 2 (`Training Outputs/post_falkner_v8_attempt2/`, 56 honest episodes):
+- The walk back east fell from 75% to 12% of honest episodes (the seeded-count reset and the
+  missing berry pull), and Togepi egg rose to 16%.
+- But Flash fired in 93% of honest episodes (52/56), at a median step of 2,248, and
+  `behind_flag_fire_steps` was empty everywhere: the behind-start rule never applied. The burst
+  detector (`_flag_burst_detected`) runs first on each step and seeded the flag baseline without
+  computing the start depth, so it stayed `None`. Unit tests called the bonus directly and missed
+  it. Fixed with one `_seed_flag_baseline` helper used by both sites, plus a regression test;
+  verified in a live env (depth 10 from `post_falkner.state`).
+- Sprout Tower 3F became the main final map (32/56). Restarted from scratch so 400 rollouts of
+  Flash-paying training do not carry over.
