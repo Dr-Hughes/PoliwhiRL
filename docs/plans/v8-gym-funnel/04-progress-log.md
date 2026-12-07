@@ -395,3 +395,20 @@ Resumed from the rollout-850 checkpoint; the log line reads
 is `train_part2.log`.
 
 Still open: forgetting from `start.state`. Leave it until the egg leg shows whether RC moves it.
+
+## 2026-12-07 — RC ring rank 1 was 57 steps from the egg; ring base 64 → 8
+
+The bootstrap worked: 9 RC episodes seeded at rank 1 (Violet City beside the Pokémon Centre door).
+All 9 failed. Each one walked into the Pokémon Centre and straight out through the Route 31 gate,
+so rank 1 was never promoted. With `reverse_curriculum_interval` 64, the log ring's nearest state
+is up to 64 steps before the fire. For a goal whose last step is one A press facing one NPC, that
+start is a whole walk away.
+
+Change: `reverse_curriculum_interval: 8` in `post_falkner_v8.json`; horizon and log spacing are
+unchanged. Rebuilt offline for flag 45, this gives 19 ranks: 9 steps before the fire (in 10:10 at
+(3,3), facing the aide), then 17, 25 and so on, out to 5,833. Cost: a save every 8 steps instead
+of 64, at about 13 ms per save, which is about 5% of the wall time.
+
+The coarse trajectory was removed from `info.pth` (backup `info.pre_rc8.pth`; `rc_stats` for 45
+reset), and the run was resumed. The bootstrap rebuilt 19 ring states. The previous log is
+`train_part3.log`.

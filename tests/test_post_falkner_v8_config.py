@@ -23,6 +23,7 @@ PLANNED = {
     "warm_start_curriculum",
     "checkpoint_story_rank_from",
     "frontier_lifelong_decay",
+    "reverse_curriculum_interval",
     "state_path",
     "probe_state_path",
     "num_rollouts",

@@ -16,6 +16,7 @@
     "num_rollouts": 8000,
     "goal_stop_enabled": false,
     "rc_seed_manifests": [],
+    "reverse_curriculum_interval": 8,
 
     "goexplore_probe_fraction": 0.25,
     "goexplore_seed_fraction": 0.6,
