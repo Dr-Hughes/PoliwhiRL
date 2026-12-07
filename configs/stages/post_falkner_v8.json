@@ -3,7 +3,7 @@
     "output_base_dir": "./Training Outputs/post_falkner_v8/",
 
     "load_checkpoint": "",
-    "warm_start_from": "./Training Outputs/pre_falkner_v8/Checkpoints",
+    "warm_start_from": "./Training Outputs/pre_falkner_v8/Checkpoints/best_goal",
     "warm_start_archive": "./Training Outputs/pre_falkner_v8/Checkpoints/info.pth",
     "warm_start_reset_value_head": false,
     "warm_start_curriculum": false,

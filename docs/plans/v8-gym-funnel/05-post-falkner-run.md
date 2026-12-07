@@ -8,7 +8,7 @@ and record enough per episode to say exactly where and why progress stops.
 
 | Choice | Setting | Why |
 |---|---|---|
-| Policy | Warm start from `pre_falkner_v8` (`warm_start_from`), value head kept | Keeps v8's battle, catching and navigation skill. The reward economy is unchanged, so the critic transfers |
+| Policy | Warm start from `pre_falkner_v8` `best_goal` (rollout 2093; the final checkpoint regressed, see 04), value head kept | Keeps v8's battle, catching and navigation skill. The reward economy is unchanged, so the critic transfers |
 | Start | `state_path: post_falkner.state` (Violet Gym, just after the win; Quilava Lv 16, 1 ball, no potions, 1,462 money) | Honest episodes now measure competence *from past Falkner*. Go-Explore and the reverse curriculum seed deeper still |
 | Archive | Carried (`warm_start_archive`) | Violet and the pre-Falkner world are already seen, so coverage reward points at new ground (Route 32 south, Union Cave), not at re-walks |
 | Curriculum state | Not carried (`warm_start_curriculum: false`, new option) | Flags already set in the start state (30, 31, 66, 1213…) never fire again. Carried targets would sit in `rc_targets` with a falling rate and pull seeds back behind the start |
@@ -61,10 +61,11 @@ Checks at rollouts 400, 800, then every 800, logged in `04-progress-log.md`.
 
 ## Launch
 
-After v8 is evaluated: choose the source checkpoint (final or `best_goal`), set
-`warm_start_from` / `warm_start_archive` to it, then run a short smoke (a scratch
-`output_base_dir`, about 20 rollouts) and launch:
+Launched 2026-12-07 from `best_goal` weights plus the final archive, after a 20-rollout smoke:
 
 ```
-uv run python main.py --config configs/stages/post_falkner_v8.json
+uv run python main.py --use_config configs/stages/post_falkner_v8.json
 ```
+
+Before-numbers to beat (v8 `best_goal` from the post-Falkner save, 32 × 16,384 steps): Togepi egg
+3%, Route 32 Pokémon Centre and everything after 0%, 22.4 maps per episode.

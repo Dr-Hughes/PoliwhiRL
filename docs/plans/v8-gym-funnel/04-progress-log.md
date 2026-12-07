@@ -242,3 +242,44 @@ measured. Plan changes are recorded here, not silently edited into 01–03.
      "opens it and backs out".
 - Goal stop is armed (v7 settings: 8 of the last 10 Falkner battles won with at least 20 in
   total, and at least 5 reaches in the last 100), so the run may end before rollout 4000.
+
+## 2026-12-07 — v8 finished (rollout 4000): evaluation and hand-over
+
+The run completed all 4,000 rollouts (the goal stop never fired: 5 honest Falkner battles, 2 wins
+over the whole run).
+
+**Guard rails** (last 200 honest episodes):
+
+| Rail | Result |
+|---|---|
+| Flags 30 / 31 / 66 ≥ 85% | 100% / 82.5% / 80.5%: a small breach on 31 and 66 |
+| Entropy in band ≥ 75% of rollouts; hard-KL rollbacks ≤ 5 | 85%; 2 rollbacks |
+| Farm check | Pass: `frontier` is the largest per-episode source (566) |
+| Honest cells, peak bucket to last ≤ 15% drop | 819 → 725 (−11.5%), pass |
+| `party_depth` small and flat | Small but rising (0 → 1.43 per episode) |
+
+**Plateau.** The archive grew by 5 cells in the final quarter. No honest discovery in the last 234
+episodes. The probe ladder's "Entered Violet Gym" fell 70% → 40% between rollouts 2400 and 4000.
+
+**Funnel** (`funnel_report.py`, last 200 honest): flag 66 80%, Flash 14%, battled Falkner 2%, beat
+Falkner 1%. 65% of episodes stall after flag 66. The most common final map is Elm's Lab (24:5,
+33 of 130), then Route 29 / New Bark: the late policy walks back east instead of north.
+
+**Segment evals** (same states and settings as the v7 baselines):
+
+| Checkpoint | Gym snapshots: battled / beat / Ruins | Pre-battle states: battled / beat | Post-Falkner save (32 × 16,384): egg / maps per ep |
+|---|---|---|---|
+| v7 final (baseline) | 14% / 3% / 78% | 73% / 33% | — |
+| v8 final (rollout 4000) | 0% / 0% / 2% | 0% / 0% | 0% / 17.0 |
+| v8 `best_goal` (rollout 2093) | 6% / 3% / 38% | 43% / 27% | 3% / 22.4 |
+
+The final checkpoint regressed. From states just outside Falkner it walks out of the gym, to
+Sprout Tower 3F (the flag-20 RC target) and to Elm's Lab. `best_goal` keeps the gym approach. From
+the post-Falkner save it reaches the Violet Pokémon Center (where the egg aide waits) in 25 of 32
+episodes and gets the Togepi egg once. Neither checkpoint reaches Route 32 south.
+
+**Hand-over:** `post_falkner_v8` warm-starts from `best_goal` weights with the final run's visit
+archive (1,332 cells, a superset). Smoke (20 rollouts) confirmed the warm start, curriculum not
+carried, 4 probe workers, honest start at Violet Gym (10:7) (6,1), and every new behaviour field
+(`map_first_steps`, end state, `last_new_map_step`). Launched 2026-12-07; see
+`05-post-falkner-run.md` for how it is judged.
