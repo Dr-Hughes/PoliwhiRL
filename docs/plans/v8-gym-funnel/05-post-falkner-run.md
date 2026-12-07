@@ -10,7 +10,7 @@ and record enough per episode to say exactly where and why progress stops.
 |---|---|---|
 | Policy | Warm start from `pre_falkner_v8` `best_goal` (rollout 2093; the final checkpoint regressed, see 04), value head kept | Keeps v8's battle, catching and navigation skill. The reward economy is unchanged, so the critic transfers |
 | Start | `state_path: post_falkner.state` (Violet Gym, just after the win; Quilava Lv 16, 1 ball, no potions, 1,462 money) | Honest episodes now measure competence *from past Falkner*. Go-Explore and the reverse curriculum seed deeper still |
-| Archive | Carried (`warm_start_archive`) | Violet and the pre-Falkner world are already seen, so coverage reward points at new ground (Route 32 south, Union Cave), not at re-walks |
+| Archive | Carried (`warm_start_archive`), with `frontier_lifelong_decay` on (no floor) | Coverage pays `1/sqrt(1 + honest visits)` per cell, so v8's well-walked ground pays about 5% and new ground (Route 32 south, Union Cave) pays in full. Without the decay, coverage is per-episode and the carried archive changes nothing: attempt 3 walked back east for coverage (see 04) |
 | Curriculum state | Not carried (`warm_start_curriculum: false`, new option) | Flags already set in the start state (30, 31, 66, 1213…) never fire again. Carried targets would sit in `rc_targets` with a falling rate and pull seeds back behind the start |
 | Seeding | `goexplore_seed_fraction` 0.6, probe fraction 0.25 | About half of all episodes honest from post-Falkner, half seeded from deeper captures |
 | Priced trainer milestones | Falkner and Bugsy (reward 5 each) | Same mechanism as v8; Bugsy is the next gym battle |

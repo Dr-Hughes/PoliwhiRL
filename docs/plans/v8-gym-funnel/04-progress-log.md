@@ -327,3 +327,25 @@ Attempt 2 (`Training Outputs/post_falkner_v8_attempt2/`, 56 honest episodes):
   verified in a live env (depth 10 from `post_falkner.state`).
 - Sprout Tower 3F became the main final map (32/56). Restarted from scratch so 400 rollouts of
   Flash-paying training do not carry over.
+
+## 2026-12-07 — attempt 3 rollout-400: coverage pays the walk back east; lifelong decay on, resumed
+
+With the behind-start rule working (Flash 31 and berry 18 unpaid fires across 52 honest episodes),
+the walk back east returned: New Bark reached in 69% of the last two buckets (median step 1,983),
+Togepi egg 4% overall and 0% in the last two buckets.
+
+Why: coverage reward is per-episode (`frontier_lifelong_decay` was off in this lineage since the
+2026-07-16 rebuild), so carrying the archive changed nothing about what pays. Honest episodes that
+went east earned 428 coverage (856 cells, 34 maps) against 149 (298 cells, 13 maps) for those that
+stayed west. The east is the largest known region; attempt 2 only stayed west because Flash was
+still paying. The design note in 05 ("coverage reward points at new ground") was wrong.
+
+Change (config only, `post_falkner_v8.json`): `frontier_lifelong_decay: true`, floor 0 (the
+inherited default). Each cell pays `1/sqrt(1 + honest visits)`. That is the same no-floor rule
+`map_lifelong_decay` already applies to maps, so the July concern (a floor turning re-sweeps into
+an annuity) does not arise. With the carried counts, East ground pays about 4.5% (Route 29 median
+479 visits, New Bark 538, Cherrygrove 516), Violet 6%, and Union Cave and most of Route 32
+(16 cells seen) 100%.
+
+Resumed from the rollout-400 checkpoint (episode 73); the reverse curriculum now targets flag 45
+(Togepi egg). The earlier part of the log is `train_part1.log`.

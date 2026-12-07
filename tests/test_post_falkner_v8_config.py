@@ -22,6 +22,7 @@ PLANNED = {
     "warm_start_reset_value_head",
     "warm_start_curriculum",
     "checkpoint_story_rank_from",
+    "frontier_lifelong_decay",
     "state_path",
     "probe_state_path",
     "num_rollouts",
