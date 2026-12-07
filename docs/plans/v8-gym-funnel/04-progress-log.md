@@ -430,3 +430,10 @@ bootstrap legs are end-aligned so the fire is in the last segment.
 
 Resumed: `bootstrap flag 45 ...: 0 ring states, 8 SIL demo segments`. The log before this is
 `train_part4.log`. Next check: `a` probability at the rank-1 state, and RC success on 45.
+
+## 2026-12-07 — stopped by hand at about rollout 1,250
+
+About 150 rollouts after the SIL demo was added, the policy at the rank-1 egg state gives `down`
+0.999 and `a` about 0.000. RC on 45 stands at 0/9. The demo has not moved the action, and it is
+not yet checked whether demo items reach the SIL loss with a positive advantage. The run was
+stopped here. Status and next steps are in `06-status-and-next.md`.
