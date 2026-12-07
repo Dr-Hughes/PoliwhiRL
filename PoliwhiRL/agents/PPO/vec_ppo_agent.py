@@ -2617,7 +2617,10 @@ class VecPPOAgent:
         egg) for 400+ rollouts with nothing to seed from. The recording's
         actions replay exactly from the true start, so replaying them with
         the ring on and only this flag targeted rebuilds the pre-fire states
-        an honest episode would have left. One attempt per flag per process.
+        an honest episode would have left. The same replay's last steps become
+        a SIL demo leg for the flag. Demo legs are not checkpointed, so a
+        resumed run with a filled pool still replays once to rebuild the demo
+        (its ring states are then discarded). One attempt per flag per process.
         """
         if not (self.rc_enabled and self.goexplore_enabled):
             return
@@ -2627,7 +2630,14 @@ class VecPPOAgent:
         tried = self.__dict__.setdefault("_rc_bootstrap_tried", set())
         for flag in list(getattr(self, "rc_targets", []) or []):
             flag = int(flag)
-            if flag in tried or self.rc_pool.get(flag) or is_map_rung(flag):
+            if flag in tried or is_map_rung(flag):
+                continue
+            need_ring = not self.rc_pool.get(flag)
+            need_demo = bool(getattr(self, "sil_enabled", False)) and not any(
+                int(leg.get("target_flag", -1)) == flag
+                for leg in getattr(self, "_sil_demo_legs", [])
+            )
+            if not (need_ring or need_demo):
                 continue
             entry = self.checkpoint_recordings.get(flag)
             if not entry or entry.get("seeded") or entry.get("kind", "flag") != "flag":
@@ -2636,18 +2646,36 @@ class VecPPOAgent:
             trajectories = _load_actions_file(entry.get("actions_path", ""))
             if not trajectories:
                 continue
-            caps = self._replay_rc_ring(flag, trajectories[0], snap_dir)
-            if caps:
+            caps, demo = self._replay_rc_ring(flag, trajectories[0], snap_dir)
+            if caps and need_ring:
                 self._ingest_rc_captures(self._filter_rc_captures(caps, False, None))
+            elif caps:
+                for cap in caps:
+                    try:
+                        os.remove(cap["path"])
+                    except (OSError, KeyError):
+                        pass
+                caps = []
+            n_demo = 0
+            if demo and need_demo:
+                # The fire's last steps also become a SIL demo leg (retired
+                # once honest play reaches the flag at rc_exit_rate): the
+                # seeded starts alone cannot teach a step the policy all but
+                # never samples (p(A) = 0.003 facing the egg aide, 2026-12-07).
+                n_demo = len(self._add_sil_demo_leg(*demo, target_flag=flag, align_end=True))
+                self._sil_demos = [seg for leg in self._sil_demo_legs for seg in leg["segments"]]
+                self._sil_demo_mems_at = None
             print(
                 f"[ReverseCurriculum] bootstrap flag {flag} from its first-honest "
-                f"recording: {len(caps)} ring states",
+                f"recording: {len(caps)} ring states, {n_demo} SIL demo segments",
                 flush=True,
             )
 
     def _replay_rc_ring(self, flag, actions, snap_dir):
         """Replay ``actions`` from the true start with the RC ring on and only
-        ``flag`` targeted; return the env's rc captures for it."""
+        ``flag`` targeted. Returns (rc captures for it, demo) where demo is
+        (images, ram, actions, rewards) for the last rc_bootstrap_demo_steps
+        steps up to the fire, or None."""
         env = None
         try:
             cfg = dict(self.config)
@@ -2662,26 +2690,40 @@ class VecPPOAgent:
             env.visit_archive.load_state(self.visit_archive.to_state())
             env.visit_archive.set_rc_targets({flag})
             env.reset()
+            obs = env.get_observation()
+            keep = max(0, int(self.config.get("rc_bootstrap_demo_steps", 256)))
+            tail = deque(maxlen=max(1, keep))
+            fired = False
             # The recorded prefix ends on the firing action (see
             # _record_checkpoint_replay, which checks the fire is reproduced).
             for action in actions:
-                _obs, _r, done, _t = env.step(int(action))
-                if (
-                    any(
-                        c.get("kind") == "rc" and int(c.get("flag", -1)) == flag
-                        for c in env.get_frontier_captures()
-                    )
-                    or done
-                ):
+                image, ram = obs["image"], obs["ram"]
+                obs, reward, done, _t = env.step(int(action))
+                tail.append((image, ram, int(action), float(reward)))
+                fired = any(
+                    c.get("kind") == "rc" and int(c.get("flag", -1)) == flag
+                    for c in env.get_frontier_captures()
+                )
+                if fired or done:
                     break
-            return [
+            caps = [
                 dict(c)
                 for c in env.get_frontier_captures()
                 if c.get("kind") == "rc" and int(c.get("flag", -1)) == flag
             ]
+            demo = None
+            if fired and keep:
+                images, rams, acts, rews = zip(*tail)
+                demo = (
+                    np.stack([np.asarray(i, dtype=np.uint8) for i in images]),
+                    np.stack([np.asarray(r, dtype=np.float32) for r in rams]),
+                    np.asarray(acts, dtype=np.int64),
+                    np.asarray(rews, dtype=np.float64),
+                )
+            return caps, demo
         except Exception as exc:  # bootstrap must never kill training
             print(f"[ReverseCurriculum] bootstrap flag {flag} failed: {exc}", flush=True)
-            return []
+            return [], None
         finally:
             if env is not None:
                 env.close()
@@ -2983,6 +3025,46 @@ class VecPPOAgent:
                 }
             )
 
+    def _add_sil_demo_leg(self, images, ram, actions, rewards, target_flag, align_end=False):
+        """Append one demo leg (whole sequence_length segments) to the SIL
+        demo pool and return its segments. Returns are the raw discounted
+        demo return; _sil_train scales them by the live reward scaler."""
+        L = self.sequence_length
+        rewards = np.asarray(rewards, dtype=np.float64)
+        returns = np.zeros_like(rewards)
+        acc = 0.0
+        for t in range(len(rewards) - 1, -1, -1):
+            acc = rewards[t] + self.gamma * acc
+            returns[t] = acc
+        n = len(rewards) // L
+        if not n:
+            return []
+        # align_end keeps the END of the leg (the fire) when it does not
+        # divide evenly; file demos keep their start (pre-refactor rule).
+        off = len(rewards) - n * L if align_end else 0
+        leg = {
+            "states": torch.from_numpy(np.asarray(images)[off:]).to(torch.uint8),
+            "ram_states": torch.from_numpy(np.asarray(ram)[off:]).float(),
+            "target_flag": int(target_flag),
+            "segments": [],
+        }
+        actions = np.asarray(actions)[off:]
+        returns = returns[off:]
+        for k in range(n):
+            s0 = k * L
+            seg = {
+                "states": leg["states"][s0 : s0 + L],
+                "ram_states": leg["ram_states"][s0 : s0 + L],
+                "actions": torch.from_numpy(actions[s0 : s0 + L]).long(),
+                "raw_returns": torch.from_numpy(returns[s0 : s0 + L]).float(),
+                "dones": torch.zeros(L, dtype=torch.bool),
+                "mems": None,
+                "leg": len(self._sil_demo_legs),
+            }
+            leg["segments"].append(seg)
+        self._sil_demo_legs.append(leg)
+        return leg["segments"]
+
     def _load_sil_demos(self, patterns):
         """Demo legs (tools/llm_agent/demos.py) as SIL segments of
         sequence_length. Returns keep the raw (unscaled) discounted demo
@@ -2991,7 +3073,6 @@ class VecPPOAgent:
         vector is skipped."""
         from PoliwhiRL.environment.gym_env import ACTIONS, RAM_OBS_DIM
 
-        L = self.sequence_length
         self._sil_demo_legs = []
         segments = []
         for path in sorted({p for pat in patterns for p in glob.glob(pat)}):
@@ -3006,35 +3087,13 @@ class VecPPOAgent:
             if names != tuple(ACTIONS):
                 print(f"[SIL] skip demo {path}: action set {names} != {tuple(ACTIONS)}")
                 continue
-            rewards = d["rewards"].astype(np.float64)
-            returns = np.zeros_like(rewards)
-            acc = 0.0
-            for t in range(len(rewards) - 1, -1, -1):
-                acc = rewards[t] + self.gamma * acc
-                returns[t] = acc
-            n = len(rewards) // L
-            if not n:
-                continue
-            leg = {
-                "states": torch.from_numpy(d["images"][: n * L]).to(torch.uint8),
-                "ram_states": torch.from_numpy(d["ram"][: n * L]).float(),
-                "target_flag": int(d["target_flag"]) if "target_flag" in d else -1,
-                "segments": [],
-            }
-            for k in range(n):
-                s0 = k * L
-                seg = {
-                    "states": leg["states"][s0 : s0 + L],
-                    "ram_states": leg["ram_states"][s0 : s0 + L],
-                    "actions": torch.from_numpy(d["actions"][s0 : s0 + L]).long(),
-                    "raw_returns": torch.from_numpy(returns[s0 : s0 + L]).float(),
-                    "dones": torch.zeros(L, dtype=torch.bool),
-                    "mems": None,
-                    "leg": len(self._sil_demo_legs),
-                }
-                leg["segments"].append(seg)
-                segments.append(seg)
-            self._sil_demo_legs.append(leg)
+            segments += self._add_sil_demo_leg(
+                d["images"],
+                d["ram"],
+                d["actions"],
+                d["rewards"],
+                int(d["target_flag"]) if "target_flag" in d else -1,
+            )
         self._sil_demo_mems_at = None
         if segments:
             print(f"[SIL] {len(segments)} demo segments in {len(self._sil_demo_legs)} legs")

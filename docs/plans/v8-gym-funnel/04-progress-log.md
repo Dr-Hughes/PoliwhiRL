@@ -412,3 +412,21 @@ of 64, at about 13 ms per save, which is about 5% of the wall time.
 The coarse trajectory was removed from `info.pth` (backup `info.pre_rc8.pth`; `rc_stats` for 45
 reset), and the run was resumed. The bootstrap rebuilt 19 ring states. The previous log is
 `train_part3.log`.
+
+## 2026-12-07 — the policy all but never presses A at the aide; the bootstrap also builds a SIL demo
+
+With rank 1 at 9 steps, 6 more RC episodes failed. Running the rollout-~1100 policy from that
+rank-1 state (10:10 at (3,3), facing the aide) gives `down` 0.992, `a` 0.003. In 8 of 8
+samples it walked straight out. The mean entropy (0.94) hides a state where the policy is
+deterministic. Seeded starts cannot teach an action that is never sampled.
+
+Change (general): the bootstrap replay also keeps the last `rc_bootstrap_demo_steps` (256)
+observations, actions and rewards up to the fire, and adds them as a SIL demo leg for the flag.
+It uses the existing demo pool (`sil_demo_fraction` of each SIL batch), and the leg retires
+once honest play reaches the flag at `rc_exit_rate`. Demo legs are not checkpointed, so a
+resumed run with a filled pool replays once more to rebuild the demo and discards that replay's
+ring. `_load_sil_demos` now shares `_add_sil_demo_leg`. File demos keep their start-alignment;
+bootstrap legs are end-aligned so the fire is in the last segment.
+
+Resumed: `bootstrap flag 45 ...: 0 ring states, 8 SIL demo segments`. The log before this is
+`train_part4.log`. Next check: `a` probability at the rank-1 state, and RC success on 45.
