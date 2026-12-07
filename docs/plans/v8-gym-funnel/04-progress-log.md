@@ -349,3 +349,49 @@ an annuity) does not arise. With the carried counts, East ground pays about 4.5%
 
 Resumed from the rollout-400 checkpoint (episode 73); the reverse curriculum now targets flag 45
 (Togepi egg). The earlier part of the log is `train_part1.log`.
+
+## 2026-12-07 — rollout 800: the egg is a talk; the reverse curriculum had nothing to seed from
+
+Probes at rollout 800:
+- Continuation from `post_falkner.state`: 0% on every goal, including the Togepi egg (v8
+  `best_goal` before-number: 3%).
+- Ladder from `start.state`: gave the egg to Elm 0%, Mr. Pokémon 30% (v8 at rollout 4000: 100%
+  and 100%). The pre-Falkner legs are being forgotten. Nothing trains from `start.state` now.
+
+Honest funnel (97 episodes), oldest to newest bucket:
+- New Bark reached: 29% → 58% → 92% → 64%.
+- Sprout Tower entered: 96% → 75% → 21% → 16%.
+- Togepi egg: 8% → 0% → 0% → 0%.
+
+Since the resume, 41 of 45 honest episodes walked east. Lifelong decay did remove the coverage
+pull: east episodes earned 15.8 frontier against 9.2 for the rest, and ended far worse overall
+(delivered −1,015 against −350). The habit is the warm-started policy's own. Every episode enters
+the Violet Pokémon Centre (10:10) at about step 75, then leaves through the Route 31 gate.
+
+Where the egg stalls, checked by hand in the live env (`tools.llm_agent.drive` from
+`post_falkner.state`):
+- Elm's call rings the moment the player leaves the gym.
+- The aide (a scientist at (4,3) in 10:10) does **not** act on entry. The player must stand at
+  (4,4), face up, press A and accept (YES is the default). `checkpoint_honest` then pays 60.
+- So the gate is a single NPC talk, one tile off the path to the nurse. The policy walks past it.
+  Go-Explore seeds inside 10:10 (9 since the resume) walk out within 8–72 steps, mostly 10–31.
+
+The reverse curriculum was inert. The progress bar has shown `rc=45@k1` since the resume, but the
+pool for 45 was empty. The env only rings pre-fire states for flags that are already targets.
+The two honest egg fires (rollouts 107 and 121) happened before 45 was a target. After that the
+honest rate fell to 0, so no ring was ever captured and every "RC" episode fell back to
+Go-Explore.
+
+Fix (general, `VecPPOAgent._bootstrap_rc_from_recordings`): when an RC target has an empty pool
+and a first-honest recording (`Runs/checkpoints/<flag>/actions.steps`), replay the recording from
+the true start once, with the ring on and only that flag targeted, and ingest the ring as an
+honest trajectory. Recordings replay exactly, so this rebuilds the states an honest fire would
+have left. Checked offline on flag 45: 14 ring states from 57 to 6,649 steps before the fire.
+Rank 1 is in Violet City beside the Pokémon Centre door, rank 14 on Route 32. Tests are in
+`tests/test_rc_bootstrap_from_recordings.py`.
+
+Resumed from the rollout-850 checkpoint; the log line reads
+`bootstrap flag 45 from its first-honest recording: 14 ring states`. The previous segment's log
+is `train_part2.log`.
+
+Still open: forgetting from `start.state`. Leave it until the egg leg shows whether RC moves it.

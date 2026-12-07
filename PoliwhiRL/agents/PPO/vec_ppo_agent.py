@@ -933,6 +933,7 @@ class VecPPOAgent:
         # first reset so workers price checkpoints and buffer RC states from
         # episode one.
         self._update_competence()
+        self._bootstrap_rc_from_recordings()
         self._flush_visit_archive(vec_env)
 
         obs = vec_env.reset()  # {"image": (N, C, H, W), "ram": (N, D)}
@@ -969,6 +970,7 @@ class VecPPOAgent:
             self.model.last_epoch_diag = {}
             self._collect_rollout(vec_env, state_seq, ram_seq, mems, ep_returns, ep_lengths)
             self._update_competence()
+            self._bootstrap_rc_from_recordings()
             # Broadcast the merged visit-archive so every worker's novelty
             # landscape reflects ALL workers' discoveries.
             self._flush_visit_archive(vec_env)
@@ -2603,6 +2605,86 @@ class VecPPOAgent:
                 f"[Checkpoint] video generation failed for '{entry.get('title')}': {exc}",
                 flush=True,
             )
+
+    def _bootstrap_rc_from_recordings(self):
+        """Fill an empty reverse-curriculum target from its first-honest
+        recording (2026-12-07).
+
+        The env only rings states for flags that are already targets, so the
+        honest fires that make a flag a target (it must fire, rarely, to be
+        "weak") leave no ring. If the honest rate then falls to 0 the pool
+        stays empty and RC is inert: post_falkner_v8 targeted flag 45 (Togepi
+        egg) for 400+ rollouts with nothing to seed from. The recording's
+        actions replay exactly from the true start, so replaying them with
+        the ring on and only this flag targeted rebuilds the pre-fire states
+        an honest episode would have left. One attempt per flag per process.
+        """
+        if not (self.rc_enabled and self.goexplore_enabled):
+            return
+        snap_dir = self.config.get("goexplore_snapshot_dir")
+        if not snap_dir:
+            return
+        tried = self.__dict__.setdefault("_rc_bootstrap_tried", set())
+        for flag in list(getattr(self, "rc_targets", []) or []):
+            flag = int(flag)
+            if flag in tried or self.rc_pool.get(flag) or is_map_rung(flag):
+                continue
+            entry = self.checkpoint_recordings.get(flag)
+            if not entry or entry.get("seeded") or entry.get("kind", "flag") != "flag":
+                continue
+            tried.add(flag)
+            trajectories = _load_actions_file(entry.get("actions_path", ""))
+            if not trajectories:
+                continue
+            caps = self._replay_rc_ring(flag, trajectories[0], snap_dir)
+            if caps:
+                self._ingest_rc_captures(self._filter_rc_captures(caps, False, None))
+            print(
+                f"[ReverseCurriculum] bootstrap flag {flag} from its first-honest "
+                f"recording: {len(caps)} ring states",
+                flush=True,
+            )
+
+    def _replay_rc_ring(self, flag, actions, snap_dir):
+        """Replay ``actions`` from the true start with the RC ring on and only
+        ``flag`` targeted; return the env's rc captures for it."""
+        env = None
+        try:
+            cfg = dict(self.config)
+            cfg["state_path"] = self._true_start_path
+            cfg.pop("state_paths", None)
+            cfg["goexplore_enabled"] = False
+            cfg["goexplore_snapshot_dir"] = snap_dir
+            cfg["action_replay_paths"] = []
+            cfg["record"] = False
+            cfg["episode_length"] = max(int(cfg.get("episode_length", 1)), len(actions) + 2)
+            env = PyBoyEnvironment(cfg)
+            env.visit_archive.load_state(self.visit_archive.to_state())
+            env.visit_archive.set_rc_targets({flag})
+            env.reset()
+            # The recorded prefix ends on the firing action (see
+            # _record_checkpoint_replay, which checks the fire is reproduced).
+            for action in actions:
+                _obs, _r, done, _t = env.step(int(action))
+                if (
+                    any(
+                        c.get("kind") == "rc" and int(c.get("flag", -1)) == flag
+                        for c in env.get_frontier_captures()
+                    )
+                    or done
+                ):
+                    break
+            return [
+                dict(c)
+                for c in env.get_frontier_captures()
+                if c.get("kind") == "rc" and int(c.get("flag", -1)) == flag
+            ]
+        except Exception as exc:  # bootstrap must never kill training
+            print(f"[ReverseCurriculum] bootstrap flag {flag} failed: {exc}", flush=True)
+            return []
+        finally:
+            if env is not None:
+                env.close()
 
     def _retry_checkpoint_recordings(self):
         """Retry interrupted first-hit replays after loading a checkpoint."""
