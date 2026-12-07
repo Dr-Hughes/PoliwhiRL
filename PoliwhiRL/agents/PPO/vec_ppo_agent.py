@@ -3645,7 +3645,15 @@ class VecPPOAgent:
             if restore_curriculum:
                 self._restore_curriculum_state(info.get("curriculum_state") or {})
             else:
-                print("[VecPPOAgent] Warm start: curriculum state not carried", flush=True)
+                # Seeded reach counts belong to the old start distribution
+                # too (see VisitArchive.reset_seeded_provenance).
+                self.visit_archive.reset_seeded_provenance()
+                self._archive_dirty = True
+                print(
+                    "[VecPPOAgent] Warm start: curriculum state and seeded archive "
+                    "counts not carried",
+                    flush=True,
+                )
 
     def load_model(self, path):
         try:

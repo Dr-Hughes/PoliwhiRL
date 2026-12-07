@@ -21,6 +21,7 @@ PLANNED = {
     "warm_start_archive",
     "warm_start_reset_value_head",
     "warm_start_curriculum",
+    "checkpoint_story_rank_from",
     "state_path",
     "probe_state_path",
     "num_rollouts",

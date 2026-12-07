@@ -283,3 +283,33 @@ archive (1,332 cells, a superset). Smoke (20 rollouts) confirmed the warm start,
 carried, 4 probe workers, honest start at Violet Gym (10:7) (6,1), and every new behaviour field
 (`map_first_steps`, end state, `last_new_map_step`). Launched 2026-12-07; see
 `05-post-falkner-run.md` for how it is judged.
+
+## 2026-12-07 — post_falkner_v8 rollout-400 check: walking backwards; two fixes, restarted
+
+Attempt 1 (kept in `Training Outputs/post_falkner_v8_attempt1/`), 48 honest episodes by rollout 400:
+
+- Honest reward about −476 per episode. **Not a regression:** it is the shaping drain of the two
+  potential terms over 49k-step episodes (frontier −570, resource −345), smaller than v8's.
+- **Backwards pull.** 75% of honest episodes walk back to New Bark Town (median first entry at
+  step 1,652) and Elm's Lab; Elm's Lab is the most common final map. Flag 39 (Route 30 berry)
+  fires in 31 of 48 honest episodes and Flash in 13. The post-Falkner save never took the berry,
+  so a full-price honest checkpoint sat behind the start. Togepi egg 10%, Union Cave 2%.
+- **Stale RC targets.** Flags 65/66 were reverse-curriculum frontier targets with 0% honest. The
+  carried v8 archive brought v8's seeded checkpoint and map counts, and frontier selection reads
+  those as "seeded play reaches it, honest never does". The start save already has 65/66, so no
+  honest episode can ever fire them.
+
+Fixes (general, no per-area tuning):
+
+1. **Behind-start checkpoints.** `checkpoint_story_rank_from` builds an empirical story order from
+   a source run's discovery log (first-reach order: 1735 < starters < 30 < 39 < 31 < 65 < 66 <
+   20 < 1213). A checkpoint that fires with a rank below the deepest ranked flag set at episode
+   start pays nothing and goes to `behind_flag_fire_step_log` (in `episode_behaviour`), not the
+   flag log, so competence and RC ignore it. Unranked flags (never reached before, e.g. 45) are
+   always forward. It adapts per episode, so seeded starts get their own depth.
+   `funnel_report.py` prints the share of episodes with behind-start fires.
+2. **Seeded provenance reset.** With `warm_start_curriculum: false`, the warm start also clears
+   the archive's seeded checkpoint and map counts (`VisitArchive.reset_seeded_provenance`); cells
+   and honest counts stay.
+
+Restarted from scratch (same warm start) on 2026-12-07.

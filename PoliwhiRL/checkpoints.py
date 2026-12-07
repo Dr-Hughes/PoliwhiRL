@@ -104,6 +104,27 @@ def is_recordable_checkpoint(flag_num):
     return flag_num in _FEATURE_BY_FLAG and flag_num not in NON_RECORDABLE_FLAGS
 
 
+def story_ranks_from_discovery_log(log):
+    """Empirical story order: {flag: rank} by when each recordable
+    checkpoint flag was first reached in a run's discovery log (ordered by
+    rollout, then step). Used to tell a skipped earlier beat (unset in a
+    later save, but first reached before something the save already has)
+    from forward progress, without hand-writing a story order per stage.
+    Flags the run never reached are absent: they always count as forward."""
+    firsts = {}
+    for entry in log or []:
+        if entry.get("type") != "flag":
+            continue
+        flag = int(entry["key"])
+        if not is_recordable_checkpoint(flag):
+            continue
+        when = (int(entry.get("rollout_idx", 0)), int(entry.get("step", 0)))
+        if flag not in firsts or when < firsts[flag]:
+            firsts[flag] = when
+    ordered = sorted(firsts, key=lambda f: (firsts[f], f))
+    return {flag: rank for rank, flag in enumerate(ordered)}
+
+
 def checkpoint_title(flag_num):
     """Return a stable human-readable title for a tracked checkpoint flag."""
     flag_num = int(flag_num)

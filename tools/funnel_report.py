@@ -280,7 +280,26 @@ def analyse(recs, ladder, buckets=4):
                 "party_size_end": _mean(b.get("party_size_end") for b in beh),
             }
         )
-    return {"n": n, "funnel": funnel, "trend": trend, "stalls": stalls}
+    # Checkpoint fires behind the episode's start (unpaid; Rewards
+    # checkpoint_story_rank): a high share means the policy still walks back
+    # to skipped earlier beats.
+    behind = collections.Counter()
+    behind_eps = 0
+    for r in recs:
+        flags = {int(f) for f, _s in (r["behaviour"] or {}).get("behind_flag_fire_steps") or []}
+        behind_eps += bool(flags)
+        behind.update(flags)
+    return {
+        "n": n,
+        "funnel": funnel,
+        "trend": trend,
+        "stalls": stalls,
+        "behind_start": {
+            "episodes": behind_eps,
+            "share": behind_eps / n if n else None,
+            "flags": behind.most_common(),
+        },
+    }
 
 
 def _f(x, pct=False, nd=2):
@@ -309,6 +328,12 @@ def print_report(res, title):
         print("\n-- Reach rate by episode bucket (oldest first) --")
         for label, rates in res["trend"].items():
             print(f"  {label[:28]:28s} " + "  ".join(f"{_f(r, pct=True):>4s}" for r in rates))
+    bs = res.get("behind_start") or {}
+    if bs.get("episodes"):
+        print(
+            f"\n-- Behind-start checkpoint fires (unpaid): {bs['episodes']} episodes "
+            f"({_f(bs['share'], pct=True)}), flags {bs['flags']} --"
+        )
     print("\n-- Stalls: episodes grouped by the last rung reached --")
     for s in res["stalls"]:
         print(

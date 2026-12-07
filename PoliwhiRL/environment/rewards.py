@@ -200,6 +200,19 @@ class Rewards:
         # is exactly what should pay) — so seeded segment training is an
         # annuity only while the honest policy still can't do it.
         self.checkpoint_competence_gating = bool(config.get("checkpoint_competence_gating", False))
+        # Behind-start checkpoints (2026-12-07). {flag: rank}, the empirical
+        # story order PPO.py builds from a source run's discovery log
+        # (checkpoint_story_rank_from). A checkpoint flag that is unset at
+        # episode start but ranks below the deepest ranked flag already set
+        # is a skipped earlier beat (the post-Falkner save never got the
+        # Route 30 berry): it pays nothing and is logged in
+        # behind_flag_fire_step_log instead of flag_fire_step_log, so
+        # competence and the reverse curriculum never target it. Without
+        # this, honest post-Falkner episodes walked back to Route 30 for it.
+        self.checkpoint_story_rank = {
+            int(k): int(v) for k, v in (config.get("checkpoint_story_rank") or {}).items()
+        }
+        self._start_story_depth = None
         self.checkpoint_competence_target = float(config.get("checkpoint_competence_target", 0.6))
         self.episode_seeded = bool(config.get("episode_seeded", False))
         # Story milestones (2026-10-29): named story beats priced above the
@@ -702,6 +715,7 @@ class Rewards:
         # series at all — and time-to-rung vs episode budget is the trigger
         # metric for reviving snapshot seeding.
         self.flag_fire_step_log = []
+        self.behind_flag_fire_step_log = []
         # Same, for map and trainer story milestones: [rung id, step] per
         # first fire this episode (see visit_archive map_rung_id /
         # trainer_rung_id). Backs first-honest recordings and the report.
@@ -748,6 +762,7 @@ class Rewards:
         # a save-state that starts mid-progress doesn't get re-paid for
         # already-true state.
         self._flag_table_initial = None
+        self._start_story_depth = None
         self._flag_table_fired = {}
         self._last_checkpoint_progress_reward = 0.0
         self._last_step_checkpoint_fires = []
@@ -911,6 +926,7 @@ class Rewards:
         self._episode_max_level = 0
         self._episode_max_key_items = 0
         self.flag_fire_step_log = []
+        self.behind_flag_fire_step_log = []
         self.milestone_fire_step_log = []
         for key in self._episode_breakdown:
             self._episode_breakdown[key] = 0.0
@@ -945,6 +961,7 @@ class Rewards:
         self._invalid_streak = 0
         self.corrupt = False
         self._flag_table_initial = None
+        self._start_story_depth = None
         self._flag_table_fired = {}
         self._prev_pokedex_seen = None
         self._prev_pokedex_owned = None
@@ -1040,7 +1057,12 @@ class Rewards:
             "nonlead_level_gains": self._episode_nonlead_level_gains,
             "top3_levels": list(self._episode_top3_levels),
             "battles": self._battle_ledger.export(),
-            "behaviour": self._behaviour.export(),
+            "behaviour": {
+                **self._behaviour.export(),
+                # [flag, step] of checkpoint fires that were behind the
+                # episode's start (unpaid; see checkpoint_story_rank).
+                "behind_flag_fire_steps": [list(e) for e in self.behind_flag_fire_step_log],
+            },
         }
 
     def _reset_episode_diagnostics(self):
@@ -1743,6 +1765,17 @@ class Rewards:
         self._talk_reward_paid_this_episode += paid
         return paid
 
+    def _is_behind_start(self, flag_num):
+        """A checkpoint first reached (in the source run) before the deepest
+        flag this episode started with: see checkpoint_story_rank."""
+        rank = self.checkpoint_story_rank.get(int(flag_num))
+        return (
+            rank is not None
+            and self._start_story_depth is not None
+            and rank < self._start_story_depth
+            and is_recordable_checkpoint(flag_num)
+        )
+
     def _global_flag_progress_bonus(self, story_flags):
         """Pays ``flag_progress_reward`` (scaled by the re-fire depletion,
         see ``_milestone_refire_scale``) for ANY fresh 0->1 transition among
@@ -1757,6 +1790,14 @@ class Rewards:
         """
         if self._flag_table_initial is None:
             self._flag_table_initial = bytes(story_flags)
+            self._start_story_depth = max(
+                (
+                    rank
+                    for flag, rank in self.checkpoint_story_rank.items()
+                    if (self._flag_table_initial[flag // 8] >> (flag % 8)) & 1
+                ),
+                default=-1,
+            )
 
         total = 0.0
         self._last_checkpoint_progress_reward = 0.0
@@ -1768,6 +1809,9 @@ class Rewards:
             start_bit = (self._flag_table_initial[byte_idx] >> bit_idx) & 1
             if now_bit == 1 and start_bit == 0:
                 self._flag_table_fired[flag_num] = True
+                if self._is_behind_start(flag_num):
+                    self.behind_flag_fire_step_log.append([int(flag_num), int(self.steps)])
+                    continue
                 if is_recordable_checkpoint(flag_num):
                     paid = self._checkpoint_progress_bonus(flag_num)
                     self._last_step_checkpoint_fires.append(int(flag_num))

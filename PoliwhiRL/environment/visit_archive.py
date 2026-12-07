@@ -425,6 +425,17 @@ class VisitArchive:
             "rc_targets": sorted(self._rc_targets),
         }
 
+    def reset_seeded_provenance(self):
+        """Forget seeded-episode checkpoint and map counts, keeping cells and
+        honest counts. A warm start into a new start distribution calls this
+        (with warm_start_curriculum false): the old run's seeded reaches
+        describe ITS seeds, and the reverse curriculum's frontier selection
+        reads them as "rungs seeded play reaches but honest play never
+        does", so flags the new start already has (post-Falkner: 65, 66)
+        would sit as targets no honest episode can ever fire."""
+        self._seeded_checkpoint_fire_counts = defaultdict(int)
+        self._seeded_map_counts = defaultdict(int)
+
     def load_state(self, state):
         """Replace both tables with a broadcast/checkpointed state."""
         self._counts = defaultdict(int)

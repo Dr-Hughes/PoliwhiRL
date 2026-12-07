@@ -7,6 +7,7 @@
     "warm_start_archive": "./Training Outputs/pre_falkner_v8/Checkpoints/info.pth",
     "warm_start_reset_value_head": false,
     "warm_start_curriculum": false,
+    "checkpoint_story_rank_from": "./Training Outputs/pre_falkner_v8/Checkpoints/info.pth",
 
     "state_path": "./emu_files/states/post_falkner.state",
     "probe_state_path": "./emu_files/states/start.state",

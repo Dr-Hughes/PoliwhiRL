@@ -51,12 +51,31 @@ def _resolve_auto_gamma(config):
         )
 
 
+def _resolve_checkpoint_story_rank(config):
+    """``checkpoint_story_rank_from: <info.pth>`` builds the empirical story
+    order (Rewards.checkpoint_story_rank) from that run's discovery log.
+    Done on every start, resumes included, so workers always have it."""
+    src = config.get("checkpoint_story_rank_from")
+    if not src or config.get("checkpoint_story_rank"):
+        return
+    import torch
+    from PoliwhiRL.checkpoints import story_ranks_from_discovery_log
+
+    info = torch.load(src, map_location="cpu", weights_only=False)
+    log = (info.get("episode_data") or {}).get("discovery_log") or info.get("discovery_log")
+    ranks = story_ranks_from_discovery_log(log)
+    config["checkpoint_story_rank"] = {str(f): r for f, r in ranks.items()}
+    order = " < ".join(str(f) for f in sorted(ranks, key=ranks.get))
+    print(f"[PPO] checkpoint story rank from {src}: {order}")
+
+
 def setup_and_train_PPO(config):
     from PoliwhiRL.environment import PyBoyEnvironment as Env
     from PoliwhiRL.agents.PPO import VecPPOAgent
 
     _resolve_auto_resume(config)
     _resolve_auto_gamma(config)
+    _resolve_checkpoint_story_rank(config)
 
     # Probe shape/action size with a single short-lived env. The vec wrapper
     # spins up its own worker processes — there is ONE training
