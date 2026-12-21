@@ -148,7 +148,11 @@ def _extract_derived_flags(story_flags):
 def _time_of_day(hour):
     """Crystal's morning (4-9), day (10-17) and night (18-3) as a one-hot."""
     hour = int(hour) % 24
-    return [float(4 <= hour < 10), float(10 <= hour < 18), float(hour >= 18 or hour < 4)]
+    return [
+        float(4 <= hour < 10),
+        float(10 <= hour < 18),
+        float(hour >= 18 or hour < 4),
+    ]
 
 
 def _build_ram_vector(
@@ -175,7 +179,9 @@ def _build_ram_vector(
     if battle:
         enemy_max = max(1, int(env_vars.get("enemy_max_hp", 1)))
         enemy_ratio = min(max(0, int(env_vars.get("enemy_hp", 0))) / enemy_max, 1.0)
-        pp = [min(int(v), 64) / 64.0 for v in env_vars.get("player_move_pp", (0, 0, 0, 0))]
+        pp = [
+            min(int(v), 64) / 64.0 for v in env_vars.get("player_move_pp", (0, 0, 0, 0))
+        ]
     else:
         enemy_ratio, pp = 0.0, [0.0] * 4
     exit_sense = env_vars.get("exit_sense")
@@ -194,12 +200,19 @@ def _build_ram_vector(
             min(int(env_vars["key_items_count"]), 25) / 25.0,
             min(int(env_vars.get("pokeball_count", 0)), 99) / 99.0,
         ]
-        + [float(player_state == 0), float(player_state == 1), float(player_state in (4, 8))]
+        + [
+            float(player_state == 0),
+            float(player_state == 1),
+            float(player_state in (4, 8)),
+        ]
         + _time_of_day(env_vars["game_hour"])
         + [enemy_ratio]
         + pp
         + [float(v) for v in env_vars.get("battle_identity", (0.0,) * _N_BATTLE_ID)]
-        + [float(int(env_vars["script_byte"]) == 255), float(int(env_vars["ui_byte"]) == 7)]
+        + [
+            float(int(env_vars["script_byte"]) == 255),
+            float(int(env_vars["ui_byte"]) == 7),
+        ]
         + [float(v) for v in env_vars.get("menu_state", (0.0,) * 5)]
         + [float(v) for v in env_vars.get("party_resources", (0.0,) * 5)]
         + [
@@ -212,7 +225,10 @@ def _build_ram_vector(
         ]
         + list(exit_sense if exit_sense is not None else (0.0, 0.0, 1.0))
         + [float(int(outcome) == i) for i in range(obs_layout.N_OUTCOMES)]
-        + [float(v) for v in env_vars.get("battle_block", (0.0,) * obs_layout.N_BATTLE_BLOCK)]
+        + [
+            float(v)
+            for v in env_vars.get("battle_block", (0.0,) * obs_layout.N_BATTLE_BLOCK)
+        ]
     )
     if len(scalars) != obs_layout.N_SCALARS:
         raise AssertionError(
@@ -227,7 +243,10 @@ def _build_ram_vector(
         current_map_id = obs_layout.map_id(env_vars["map_bank"], env_vars["map_num"])
     out = np.zeros(obs_layout.OBS_DIM, dtype=np.float32)
     out[obs_layout.SCALARS] = scalars
-    out[obs_layout.CATEGORICAL] = (float(current_map_id), float(int(env_vars["bgm_id"]) & 255))
+    out[obs_layout.CATEGORICAL] = (
+        float(current_map_id),
+        float(int(env_vars["bgm_id"]) & 255),
+    )
     out[obs_layout.FLAGS] = observed_flags(story_flags_raw)
     if events is not None:
         out[obs_layout.EVENTS] = events
@@ -277,6 +296,10 @@ class PyBoyEnvironment(gym.Env):
         # visit_archive, so its progress-activity tracking spans the whole
         # worker lifetime. See domain_reward_balancer.py.
         self.domain_balancer = DomainRewardBalancer(config)
+        # Battle engagement/win decay counters, kept across env.reset() (which
+        # recreates Rewards every episode) so repeating the same solved trainer
+        # battles in a later episode stays decayed instead of re-paying full.
+        self._battle_decay = {"engaged": {}, "won": {}}
         self.button = 0
         self.actions = list(ACTIONS)
         self.ignored_buttons = config["ignored_buttons"]
@@ -346,7 +369,9 @@ class PyBoyEnvironment(gym.Env):
                     cap=int(config.get("settle_frame_cap", 1200)),
                 )
             else:
-                print("[env] ROM is not pokecrystal 1.0; settle stepping off, fixed frame-skip")
+                print(
+                    "[env] ROM is not pokecrystal 1.0; settle stepping off, fixed frame-skip"
+                )
         # Instant text + battle scene off, re-asserted every step (the agent
         # can reach the OPTION menu). None leaves the save's options alone.
         self._game_options = config.get("game_options_byte", FAST_OPTIONS)
@@ -382,7 +407,9 @@ class PyBoyEnvironment(gym.Env):
         # this many separate times this episode without ever entering stops
         # being a target until the next story flag fires. 0 disables. See
         # _note_frontier_approaches.
-        self._run_frontier_retire_after = int(config.get("run_frontier_retire_approaches", 0))
+        self._run_frontier_retire_after = int(
+            config.get("run_frontier_retire_approaches", 0)
+        )
         self._reset_run_frontier()
 
         # Go-Explore frontier snapshot capture (opt-in via goexplore_enabled).
@@ -402,8 +429,12 @@ class PyBoyEnvironment(gym.Env):
         # the next choke point — the exit from a pocket a map-entrance seed can
         # never reach. Cell mode caps captures/episode to bound disk.
         self._goexplore_granularity = config.get("goexplore_capture_granularity", "map")
-        self._goexplore_map_count_max = int(config.get("goexplore_capture_map_count_max", 100))
-        self._goexplore_cell_count_max = int(config.get("goexplore_capture_cell_count_max", 3))
+        self._goexplore_map_count_max = int(
+            config.get("goexplore_capture_map_count_max", 100)
+        )
+        self._goexplore_cell_count_max = int(
+            config.get("goexplore_capture_cell_count_max", 3)
+        )
         self._goexplore_max_captures_per_ep = int(
             config.get("goexplore_max_captures_per_episode", 3)
         )
@@ -440,8 +471,12 @@ class PyBoyEnvironment(gym.Env):
         # agent in states where it has a second Pokemon to learn to SWITCH to
         # in battle — without ever rewarding the ball-throw directly. Additive
         # to map/cell/flag capture; independent switch.
-        self._goexplore_catch_capture = bool(config.get("goexplore_catch_capture", False))
-        self._goexplore_catch_party_min = int(config.get("goexplore_catch_party_min", 2))
+        self._goexplore_catch_capture = bool(
+            config.get("goexplore_catch_capture", False)
+        )
+        self._goexplore_catch_party_min = int(
+            config.get("goexplore_catch_party_min", 2)
+        )
         self._goexplore_snapshot_dir = config.get("goexplore_snapshot_dir")
         self._frontier_capture_seq = 0
         self._frontier_captures = []
@@ -454,7 +489,9 @@ class PyBoyEnvironment(gym.Env):
         self._pending_flag_capture = None
         self._frontier_capture_count_this_episode = 0
         self._progress_capture_count_this_episode = 0
-        self._precheckpoint_states = deque(maxlen=self._goexplore_precheckpoint_buffer_size)
+        self._precheckpoint_states = deque(
+            maxlen=self._goexplore_precheckpoint_buffer_size
+        )
         # Reverse-curriculum capture (2026-10-25, opt-in). In HONEST episodes
         # keep a sparse ring of clean in-memory save-states (one every
         # reverse_curriculum_interval steps, the newest
@@ -481,7 +518,9 @@ class PyBoyEnvironment(gym.Env):
         self._rc_slot_pending = False
         # Priced trainer milestones (story_milestones type "trainer") count as
         # reverse-curriculum fires too (v8 plan I2).
-        self._rc_milestone_rungs = bool(config.get("reverse_curriculum_milestone_rungs", False))
+        self._rc_milestone_rungs = bool(
+            config.get("reverse_curriculum_milestone_rungs", False)
+        )
         self._rc_captured_flags_this_episode = set()
         self._rc_maps_seen_this_episode = set()
         if self._goexplore_enabled and self._goexplore_snapshot_dir:
@@ -537,7 +576,9 @@ class PyBoyEnvironment(gym.Env):
             tag = f"p{int(party_size)}team"
         else:
             tag = f"c{int(count)}"
-        fname = f"fr_p{os.getpid()}_{self._frontier_capture_seq}_b{bank}_m{num}_{tag}.state"
+        fname = (
+            f"fr_p{os.getpid()}_{self._frontier_capture_seq}_b{bank}_m{num}_{tag}.state"
+        )
         self._frontier_capture_seq += 1
         path = os.path.join(self._goexplore_snapshot_dir, fname)
         try:
@@ -571,7 +612,9 @@ class PyBoyEnvironment(gym.Env):
         steps, only while the agent has targets. Seeded episodes buffer too;
         the agent decides which of their captures it keeps."""
         if not (
-            self._rc_enabled and self._goexplore_snapshot_dir and self.visit_archive.rc_targets()
+            self._rc_enabled
+            and self._goexplore_snapshot_dir
+            and self.visit_archive.rc_targets()
         ):
             return
         if self.steps % self._rc_interval == 0:
@@ -737,7 +780,8 @@ class PyBoyEnvironment(gym.Env):
                         else []
                     )
                     if is_recordable_checkpoint(bit)
-                    and int(bit) not in getattr(self, "_rearmed_checkpoint_flags", set())
+                    and int(bit)
+                    not in getattr(self, "_rearmed_checkpoint_flags", set())
                 )
             seen_candidates = set()
             for bit, n in candidates:
@@ -753,15 +797,22 @@ class PyBoyEnvironment(gym.Env):
                     self._pending_flag_capture = (int(bit), int(n))
                     break
 
-        valid = is_ram_state_valid(env_vars) and not env_vars.get("script_active", False)
+        valid = is_ram_state_valid(env_vars) and not env_vars.get(
+            "script_active", False
+        )
 
         # Flag-state capture: snapshot the pending rare-flag state once we're on
         # a clean frame.
-        if self._goexplore_flag_capture and self._pending_flag_capture is not None and valid:
+        if (
+            self._goexplore_flag_capture
+            and self._pending_flag_capture is not None
+            and valid
+        ):
             bit, n = self._pending_flag_capture
             if (
                 bit not in self._captured_flags_this_episode
-                and self._frontier_capture_count_this_episode < self._goexplore_max_captures_per_ep
+                and self._frontier_capture_count_this_episode
+                < self._goexplore_max_captures_per_ep
                 and self._save_frontier_state(env_vars, n, kind="flag", flag=bit)
             ):
                 self._captured_flags_this_episode.add(bit)
@@ -800,7 +851,10 @@ class PyBoyEnvironment(gym.Env):
                 )
 
         if self._goexplore_granularity == "cell":
-            if self._frontier_capture_count_this_episode >= self._goexplore_max_captures_per_ep:
+            if (
+                self._frontier_capture_count_this_episode
+                >= self._goexplore_max_captures_per_ep
+            ):
                 return
             cell = self.visit_archive.cell_key(bank, num, x, y)
             if cell in self._captured_cells_this_episode:
@@ -812,7 +866,10 @@ class PyBoyEnvironment(gym.Env):
             self._frontier_capture_count_this_episode += 1
             self._save_frontier_state(env_vars, count, kind="cell")
         else:  # "map"
-            if self._frontier_capture_count_this_episode >= self._goexplore_max_captures_per_ep:
+            if (
+                self._frontier_capture_count_this_episode
+                >= self._goexplore_max_captures_per_ep
+            ):
                 return
             map_key = (bank, num)
             if map_key in self._captured_maps_this_episode:
@@ -933,7 +990,9 @@ class PyBoyEnvironment(gym.Env):
         observation = self.get_observation()
 
         if self.record:
-            self.save_step_img_data(self.record_folder, outdir=self.config["record_path"])
+            self.save_step_img_data(
+                self.record_folder, outdir=self.config["record_path"]
+            )
 
         truncated = bool(self.reward_calculator.truncated)
         return observation, self._fitness, self.done, truncated
@@ -965,7 +1024,9 @@ class PyBoyEnvironment(gym.Env):
                 self.reward_calculator, env_vars
             )[0]
         self._last_env_vars = env_vars
-        self._fitness, reward_done = self.reward_calculator.calculate_reward(env_vars, self.button)
+        self._fitness, reward_done = self.reward_calculator.calculate_reward(
+            env_vars, self.button
+        )
         if reward_done:
             self.done = True
 
@@ -990,7 +1051,9 @@ class PyBoyEnvironment(gym.Env):
         )
         current_map_id = None
         if self._map_id_dropout > 0.0 and self._obs_rng.random() < self._map_id_dropout:
-            current_map_id = 0  # hidden: the policy has to place itself from what it sees
+            current_map_id = (
+                0  # hidden: the policy has to place itself from what it sees
+            )
         ram = _build_ram_vector(
             env_vars,
             stagnation_clock=rc.stagnation_fraction(),
@@ -1026,7 +1089,11 @@ class PyBoyEnvironment(gym.Env):
             int(env_vars["Y"]),
         )
         explored = rc.explored_maps
-        key = (len(explored), self._rf_epoch, sum(len(c) for c in self._rf_blockers.values()))
+        key = (
+            len(explored),
+            self._rf_epoch,
+            sum(len(c) for c in self._rf_blockers.values()),
+        )
         field = self._exit_field
         if field is None or key != self._exit_key or node not in field[1]:
             cf = self._collision_field
@@ -1044,7 +1111,9 @@ class PyBoyEnvironment(gym.Env):
                     }
                 return (x, y) in cells
 
-            blocked = {(mp, x, y) for mp, cells in self._rf_blockers.items() for x, y in cells}
+            blocked = {
+                (mp, x, y) for mp, cells in self._rf_blockers.items() for x, y in cells
+            }
             field = cf.distance_field(
                 self.pyboy.memory,
                 env_vars,
@@ -1057,7 +1126,11 @@ class PyBoyEnvironment(gym.Env):
             return None
         dist = field[0][node]
         direction = RomCollisionField.descent_direction(field, node) or [0.0, 0.0]
-        return (float(direction[0]), float(direction[1]), min(dist, EXIT_HORIZON) / EXIT_HORIZON)
+        return (
+            float(direction[0]),
+            float(direction[1]),
+            min(dist, EXIT_HORIZON) / EXIT_HORIZON,
+        )
 
     def _reset_run_frontier(self):
         self._exit_field = None
@@ -1109,7 +1182,9 @@ class PyBoyEnvironment(gym.Env):
             self._reset_frontier_retirement()
         mp = (int(env_vars["map_bank"]), int(env_vars["map_num"]))
         px, py = int(env_vars["X"]), int(env_vars["Y"])
-        live = {(x, y) for x, y, moving in env_vars.get("npc_objects", ()) if not moving}
+        live = {
+            (x, y) for x, y, moving in env_vars.get("npc_objects", ()) if not moving
+        }
         known = self._rf_blockers.setdefault(mp, set())
         for cell in list(known):
             if cell not in live and abs(cell[0] - px) <= 3 and abs(cell[1] - py) <= 3:
@@ -1169,8 +1244,15 @@ class PyBoyEnvironment(gym.Env):
         self._note_frontier_approaches(node, is_target)
         key = (len(rc._ever_visited_cells_this_episode), len(self._rf_retired))
         field = self._rf_field
-        if field is None or blockers_changed or key != self._rf_key or node not in field[1]:
-            blocked = {(mp, x, y) for mp, cells in self._rf_blockers.items() for x, y in cells}
+        if (
+            field is None
+            or blockers_changed
+            or key != self._rf_key
+            or node not in field[1]
+        ):
+            blocked = {
+                (mp, x, y) for mp, cells in self._rf_blockers.items() for x, y in cells
+            }
             field = self._collision_field.distance_field(
                 self.pyboy.memory,
                 env_vars,
@@ -1198,6 +1280,7 @@ class PyBoyEnvironment(gym.Env):
             reward_config,
             visit_archive=self.visit_archive,
             domain_balancer=self.domain_balancer,
+            battle_decay=self._battle_decay,
         )
         self._fitness = 0
         self._frontier_captures = []
@@ -1272,7 +1355,9 @@ class PyBoyEnvironment(gym.Env):
             # so a tile's pixels reached into its neighbours' patch vectors.
             # This changes EVERY observation, so pre-change checkpoints, demos
             # and recordings are not comparable with anything after it.
-            numpy_image = np.array(pil_image.resize((new_width, new_height), OBS_RESIZE_FILTER))
+            numpy_image = np.array(
+                pil_image.resize((new_width, new_height), OBS_RESIZE_FILTER)
+            )
 
         if use_grayscale:
             numpy_image = np.array(Image.fromarray(numpy_image).convert("L"))
@@ -1449,7 +1534,8 @@ class PyBoyEnvironment(gym.Env):
             },
             "extended": {k: int(v) for k, v in extended.items()},
             "byte_windows_hex": {
-                name: " ".join(f"{b:02x}" for b in bs) for name, bs in byte_windows.items()
+                name: " ".join(f"{b:02x}" for b in bs)
+                for name, bs in byte_windows.items()
             },
         }
 
@@ -1543,7 +1629,9 @@ class PyBoyEnvironment(gym.Env):
                         "window": name,
                         "offset": offset,
                         "changes": int(count),
-                        "first_change_step": int(self._debug_first_change[name][offset]),
+                        "first_change_step": int(
+                            self._debug_first_change[name][offset]
+                        ),
                         "values_seen": values,
                         "n_distinct_values": len(values),
                     }
@@ -1588,7 +1676,9 @@ class PyBoyEnvironment(gym.Env):
         }
 
         with open(save_path, "wb") as f:
-            pickle.dump({"emulator_state": emulator_state_bytes, "gym_state": gym_state}, f)
+            pickle.dump(
+                {"emulator_state": emulator_state_bytes, "gym_state": gym_state}, f
+            )
 
     def load_gym_state(self, load_path, updated_steps=None, updated_n_goals=None):
         try:

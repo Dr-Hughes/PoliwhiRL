@@ -146,7 +146,9 @@ def is_ram_state_valid(env_vars):
 
 
 class Rewards:
-    def __init__(self, config, visit_archive=None, domain_balancer=None):
+    def __init__(
+        self, config, visit_archive=None, domain_balancer=None, battle_decay=None
+    ):
         self.goals = GoalsManager(config)
         # The visit archive must outlive any individual Rewards instance
         # (env.reset() re-instantiates Rewards every episode). The owning
@@ -156,14 +158,18 @@ class Rewards:
         # Only the map-count side of the archive is used now (cell novelty
         # is per-episode — see module docstring), but it's still the right
         # place for the run-wide new-map ledger to live.
-        self.visit_archive = visit_archive if visit_archive is not None else VisitArchive()
+        self.visit_archive = (
+            visit_archive if visit_archive is not None else VisitArchive()
+        )
         # Cross-episode per-domain reward balancing (see
         # domain_reward_balancer.py) — opt-in, off unless the owning env
         # passes one in with domain_reward_balancing_enabled set. Falls back
         # to a private, per-episode (so effectively disabled) instance in
         # unit tests that construct Rewards directly.
         self.domain_balancer = (
-            domain_balancer if domain_balancer is not None else DomainRewardBalancer(config)
+            domain_balancer
+            if domain_balancer is not None
+            else DomainRewardBalancer(config)
         )
 
         self.max_steps = config["episode_length"]
@@ -174,7 +180,9 @@ class Rewards:
         # the rest of the episode's reward, which is what stops the policy
         # from learning a goal and then abandoning it. Stage 1 (short,
         # simple) is the one place this is worth turning on.
-        self.terminate_on_goal_complete = bool(config.get("terminate_on_goal_complete", False))
+        self.terminate_on_goal_complete = bool(
+            config.get("terminate_on_goal_complete", False)
+        )
 
         # ---- Milestone rewards (primary signal, always-on — see module docstring) ----
         self.flag_progress_reward = config.get("flag_progress_reward", 500)
@@ -199,7 +207,9 @@ class Rewards:
         # honest-competence price (a reverse-curriculum success on a weak rung
         # is exactly what should pay) — so seeded segment training is an
         # annuity only while the honest policy still can't do it.
-        self.checkpoint_competence_gating = bool(config.get("checkpoint_competence_gating", False))
+        self.checkpoint_competence_gating = bool(
+            config.get("checkpoint_competence_gating", False)
+        )
         # Behind-start checkpoints (2026-12-07). {flag: rank}, the empirical
         # story order PPO.py builds from a source run's discovery log
         # (checkpoint_story_rank_from). A checkpoint flag that is unset at
@@ -210,10 +220,13 @@ class Rewards:
         # competence and the reverse curriculum never target it. Without
         # this, honest post-Falkner episodes walked back to Route 30 for it.
         self.checkpoint_story_rank = {
-            int(k): int(v) for k, v in (config.get("checkpoint_story_rank") or {}).items()
+            int(k): int(v)
+            for k, v in (config.get("checkpoint_story_rank") or {}).items()
         }
         self._start_story_depth = None
-        self.checkpoint_competence_target = float(config.get("checkpoint_competence_target", 0.6))
+        self.checkpoint_competence_target = float(
+            config.get("checkpoint_competence_target", 0.6)
+        )
         self.episode_seeded = bool(config.get("episode_seeded", False))
         # Story milestones (2026-10-29): named story beats priced above the
         # flat checkpoint_progress_reward. A flag milestone re-prices a
@@ -245,7 +258,9 @@ class Rewards:
                 # leader), won or lost; see _trainer_milestone_bonus.
                 self._trainer_milestone_price[int(milestone["trainer_class"])] = price
             else:
-                raise ValueError(f"story milestone type must be flag, map or trainer: {milestone}")
+                raise ValueError(
+                    f"story milestone type must be flag, map or trainer: {milestone}"
+                )
         self.map_goal_reward = config.get("map_goal_reward", 250)
         self.maps_visited_reward = config.get("maps_visited_reward", 0)
         self.pokedex_owned_reward = config.get("pokedex_owned_reward", 150)
@@ -271,7 +286,9 @@ class Rewards:
         # Proxies the mandatory Route 29 rival fight via battle_type == 2
         # (see _battle_progress docstring) — a durable milestone bridging the
         # long gap between getting the Mystery Egg and delivering it to Elm.
-        self.first_trainer_battle_reward = config.get("first_trainer_battle_reward", 40.0)
+        self.first_trainer_battle_reward = config.get(
+            "first_trainer_battle_reward", 40.0
+        )
         self.first_trainer_battle_seeded_reward = config.get(
             "first_trainer_battle_seeded_reward", 10.0
         )
@@ -299,7 +316,9 @@ class Rewards:
         # happens, rather than relying on the capped/decayed battle_win_reward
         # (which exists purely to shape in-episode behaviour, not to make a
         # run-wide first-ever event maximally salient).
-        self.first_trainer_battle_win_reward = config.get("first_trainer_battle_win_reward", 50.0)
+        self.first_trainer_battle_win_reward = config.get(
+            "first_trainer_battle_win_reward", 50.0
+        )
         self.first_trainer_battle_win_seeded_reward = config.get(
             "first_trainer_battle_win_seeded_reward", 15.0
         )
@@ -332,11 +351,15 @@ class Rewards:
         # threshold ~400 times and a real second-species catch then paid
         # 30/sqrt(400). With this on, _global_pokedex_bonus stops paying for
         # owned rises entirely (seen rises still pay).
-        self.species_catch_reward_enabled = bool(config.get("species_catch_reward_enabled", False))
+        self.species_catch_reward_enabled = bool(
+            config.get("species_catch_reward_enabled", False)
+        )
         self.species_catch_reward = float(
             config.get("species_catch_reward", self.pokedex_owned_reward)
         )
-        self.species_catch_reward_floor = float(config.get("species_catch_reward_floor", 0.34))
+        self.species_catch_reward_floor = float(
+            config.get("species_catch_reward_floor", 0.34)
+        )
 
         # ---- NPC / object interaction novelty (2026-10-25, opt-in) ----
         # Pays npc_talk_reward the first time per episode an A press from the
@@ -400,7 +423,9 @@ class Rewards:
         # pays near full price. Re-baselined across any party-size change,
         # so a catch, a deposit/withdraw or a faint-and-release never pays
         # by itself; the lead (rank 1) stays with the total-level channel.
-        self.party_depth_level_reward = float(config.get("party_depth_level_reward", 0.0))
+        self.party_depth_level_reward = float(
+            config.get("party_depth_level_reward", 0.0)
+        )
         self.party_depth_ranks = int(config.get("party_depth_ranks", 3))
         self._prev_depth_levels = None
 
@@ -424,12 +449,16 @@ class Rewards:
         # does — see VecPPOAgent._frontier_rungs). Priced like a durable
         # checkpoint under competence gating, so it fades as the honest rate
         # rises and the map stops being a target. 0 disables.
-        self.frontier_rung_entry_reward = float(config.get("frontier_rung_entry_reward", 0.0))
+        self.frontier_rung_entry_reward = float(
+            config.get("frontier_rung_entry_reward", 0.0)
+        )
         # OPTIONAL NGU-style lifelong term (default OFF — the one place that
         # uses training-wide global knowledge). When enabled, the per-cell
         # coverage payout decays toward a configurable floor as completed
         # episodes of the same provenance (honest or seeded) reach the cell.
-        self.frontier_lifelong_decay = bool(config.get("frontier_lifelong_decay", False))
+        self.frontier_lifelong_decay = bool(
+            config.get("frontier_lifelong_decay", False)
+        )
         self.frontier_lifelong_decay_floor = max(
             0.0,
             min(1.0, float(config.get("frontier_lifelong_decay_floor", 0.0))),
@@ -562,8 +591,12 @@ class Rewards:
         self._potential_gamma = float(
             config.get("potential_shaping_gamma", config.get("ppo_gamma", 1.0))
         )
-        self.run_frontier_potential_coef = float(config.get("run_frontier_potential_coef", 0.0))
-        self.run_frontier_horizon = float(config.get("run_frontier_potential_horizon", 256))
+        self.run_frontier_potential_coef = float(
+            config.get("run_frontier_potential_coef", 0.0)
+        )
+        self.run_frontier_horizon = float(
+            config.get("run_frontier_potential_horizon", 256)
+        )
         self.resource_potential_coef = float(config.get("resource_potential_coef", 0.0))
         self._prev_frontier_potential = None
         self._prev_resource_potential = None
@@ -804,8 +837,20 @@ class Rewards:
         # Battle-progress trackers.
         self._prev_battle_type = None
         self._prev_enemy_hp = None
-        self._battle_engaged_maps = {}
-        self._battle_won_maps = {}
+        # The battle engagement/win DECAY counters are RUN-WIDE, not per-episode:
+        # env.reset() recreates this Rewards every episode, so counters owned
+        # here were wiped each episode and the same already-solved trainer
+        # battles on the same map re-paid up to the 100/episode trainer cap
+        # forever (post_falkner_v8: 6 identical trainer battles every episode,
+        # ~82 battle reward/ep, 60.6% of last-quarter honest reward while
+        # honest coverage collapsed). The owning PyBoyEnvironment passes a
+        # dict it keeps across resets, like visit_archive; unit tests that
+        # construct Rewards directly fall back to a private dict.
+        self._battle_decay = (
+            battle_decay if battle_decay is not None else {"engaged": {}, "won": {}}
+        )
+        self._battle_engaged_maps = self._battle_decay["engaged"]
+        self._battle_won_maps = self._battle_decay["won"]
         self._battle_reward_paid_wild = 0.0
         self._battle_reward_paid_trainer = 0.0
         self._first_trainer_battle_fired_this_episode = False
@@ -932,8 +977,14 @@ class Rewards:
             self._episode_breakdown[key] = 0.0
         self._prev_battle_type = None
         self._prev_enemy_hp = None
-        self._battle_engaged_maps = {}
-        self._battle_won_maps = {}
+        # Battle engagement/win DECAY counters are deliberately NOT reset here:
+        # every episode resets to the same save, so a per-episode reset made the
+        # same already-solved trainer battles pay full (up to the 100/episode
+        # trainer cap) again every episode. post_falkner_v8's last-quarter
+        # honest reward was 60.6% battle (many episodes at the 100.18 cap)
+        # while honest coverage collapsed. Keeping the decay run-wide (still
+        # keyed by (map, battle_type)) means only genuinely new fights pay
+        # near-full. The per-episode paid caps below still bound each episode.
         self._battle_reward_paid_wild = 0.0
         self._battle_reward_paid_trainer = 0.0
         self._first_trainer_battle_fired_this_episode = False
@@ -1061,7 +1112,9 @@ class Rewards:
                 **self._behaviour.export(),
                 # [flag, step] of checkpoint fires that were behind the
                 # episode's start (unpaid; see checkpoint_story_rank).
-                "behind_flag_fire_steps": [list(e) for e in self.behind_flag_fire_step_log],
+                "behind_flag_fire_steps": [
+                    list(e) for e in self.behind_flag_fire_step_log
+                ],
             },
         }
 
@@ -1119,7 +1172,9 @@ class Rewards:
                 env_vars.get("battle_type", 0), env_vars.get("other_trainer_class", 0)
             )
             party_size, party_level, _party_hp, party_exp = env_vars["party_info"]
-            self.goals.check_pokedex_goals(env_vars["pokedex_seen"], env_vars["pokedex_owned"])
+            self.goals.check_pokedex_goals(
+                env_vars["pokedex_seen"], env_vars["pokedex_owned"]
+            )
             self.goals.check_level_goals(party_size, party_level)
 
             r_map_goal = map_fires * self.map_goal_reward
@@ -1138,7 +1193,9 @@ class Rewards:
             r_depth = self._party_depth_bonus(env_vars)
             r_key_item = self._global_key_item_bonus(env_vars.get("key_items_count", 0))
 
-            r_battle, r_first_trainer_battle, r_first_trainer_win = self._battle_progress(env_vars)
+            r_battle, r_first_trainer_battle, r_first_trainer_win = (
+                self._battle_progress(env_vars)
+            )
             r_catch = self._catch_progress(env_vars)
             maps_known = len(self.explored_maps)
             r_map = self._new_map_bonus(env_vars)
@@ -1150,7 +1207,9 @@ class Rewards:
             r_front = self._frontier_novelty_bonus(env_vars)
             r_menu = self._menu_novelty_bonus(env_vars)
             if self._track_event_fires:
-                self._last_step_event_fires = self._detect_event_fires(env_vars["story_flags"])
+                self._last_step_event_fires = self._detect_event_fires(
+                    env_vars["story_flags"]
+                )
             r_event = self._event_novelty_bonus()
             r_talk = self._npc_talk_bonus(env_vars, button_press)
             r_wo = self._check_whiteout(env_vars)
@@ -1174,7 +1233,9 @@ class Rewards:
             )
 
             self._episode_breakdown["flag"] += r_flag - r_checkpoint
-            checkpoint_key = "checkpoint_seeded" if self.episode_seeded else "checkpoint_honest"
+            checkpoint_key = (
+                "checkpoint_seeded" if self.episode_seeded else "checkpoint_honest"
+            )
             self._episode_breakdown[checkpoint_key] += r_checkpoint
             self._episode_breakdown["map_goal"] += r_map_goal
             self._episode_breakdown["maps_visited"] += r_maps_visited
@@ -1261,7 +1322,9 @@ class Rewards:
                 + self.n_level_goals_completed()
             )
             if rung > self._prev_rung:
-                self.goal_fire_steps.extend([int(self.steps)] * (rung - self._prev_rung))
+                self.goal_fire_steps.extend(
+                    [int(self.steps)] * (rung - self._prev_rung)
+                )
                 self._prev_rung = rung
 
             if self.terminate_on_goal_complete and self.goals.all_goal_thresholds_met():
@@ -1325,7 +1388,10 @@ class Rewards:
             self.truncated = True
             self.truncation_cause = "budget"
 
-        if self._stagnation_limit > 0 and self._stagnation_steps >= self._stagnation_limit:
+        if (
+            self._stagnation_limit > 0
+            and self._stagnation_steps >= self._stagnation_limit
+        ):
             # Stagnation cut-off: the episode has gone a full threshold of
             # free-walking steps without touching a single new-this-episode
             # cell — it is absorbed in a loop (wall, pacing, or otherwise) or
@@ -1364,7 +1430,8 @@ class Rewards:
                 self.truncation_cause = "battle_stagnation"
 
         if self.corrupt or (
-            self.corrupt_invalid_streak > 0 and self._invalid_streak >= self.corrupt_invalid_streak
+            self.corrupt_invalid_streak > 0
+            and self._invalid_streak >= self.corrupt_invalid_streak
         ):
             # Zero-bootstrap terminal; vec_env strips the episode's archive /
             # milestone / capture payload so garbage WRAM never propagates.
@@ -1390,13 +1457,17 @@ class Rewards:
         clipped_total = float(np.clip(rounded_total + carry_in, -self.clip, self.clip))
         excess = rounded_total + carry_in - clipped_total
         if excess > 0:
-            self._clip_carry = min(excess, carry_in + max(0.0, self._milestone_payout_this_step))
+            self._clip_carry = min(
+                excess, carry_in + max(0.0, self._milestone_payout_this_step)
+            )
         self._milestone_payout_this_step = 0.0
         delivered = np.float32(clipped_total)
 
         self._episode_breakdown["rounding_adjustment"] += rounded_total - raw_total
         self._episode_breakdown["clip_adjustment"] += clipped_total - rounded_total
-        self._episode_breakdown["delivery_cast_adjustment"] += float(delivered) - clipped_total
+        self._episode_breakdown["delivery_cast_adjustment"] += (
+            float(delivered) - clipped_total
+        )
         self._episode_breakdown["delivered_total"] += float(delivered)
         self.cumulative_reward += float(delivered)
         return delivered, self.done
@@ -1552,7 +1623,9 @@ class Rewards:
             int(env_vars["Y"]),
             int(env_vars.get("player_direction", 0)),
         )
-        free = not env_vars.get("script_active", False) and not int(env_vars.get("battle_type", 0))
+        free = not env_vars.get("script_active", False) and not int(
+            env_vars.get("battle_type", 0)
+        )
         prev = self._prev_walk_state
         if free and prev is not None:
             pressed = _BUTTON_DIRECTION.get(button_press)
@@ -1611,7 +1684,9 @@ class Rewards:
         if mkey in self._milestone_thresholds_paid:
             return 0.0
         self._milestone_thresholds_paid.add(mkey)
-        n = self.visit_archive.checkpoint_fire_count(flag_num, seeded=self.episode_seeded)
+        n = self.visit_archive.checkpoint_fire_count(
+            flag_num, seeded=self.episode_seeded
+        )
         self._checkpoint_fires_pending.add(int(flag_num))
         price = float(self.checkpoint_progress_reward)
         if not self.episode_seeded:
@@ -1654,7 +1729,9 @@ class Rewards:
         if self.checkpoint_competence_gating:
             return price * self.competence_scale(rung)
         n = self.visit_archive.checkpoint_fire_count(rung, seeded=False)
-        return price * max(self.honest_checkpoint_reward_floor, 1.0 / math.sqrt(1.0 + n))
+        return price * max(
+            self.honest_checkpoint_reward_floor, 1.0 / math.sqrt(1.0 + n)
+        )
 
     def _trainer_milestone_bonus(self, env_vars):
         """First battle this episode against a configured trainer class (a
@@ -1692,7 +1769,9 @@ class Rewards:
         n = self.visit_archive.checkpoint_fire_count(rung, seeded=self.episode_seeded)
         if self.episode_seeded:
             return self.seeded_checkpoint_progress_reward / math.sqrt(1.0 + n)
-        return price * max(self.honest_checkpoint_reward_floor, 1.0 / math.sqrt(1.0 + n))
+        return price * max(
+            self.honest_checkpoint_reward_floor, 1.0 / math.sqrt(1.0 + n)
+        )
 
     def competence_scale(self, flag_num):
         """Price multiplier for a durable checkpoint under competence gating:
@@ -1732,7 +1811,9 @@ class Rewards:
         step's free-walking position/facing; an interaction is that step
         followed by an A press that leaves a script running."""
         context = None
-        if not env_vars.get("script_active", False) and (int(env_vars.get("battle_type", 0)) == 0):
+        if not env_vars.get("script_active", False) and (
+            int(env_vars.get("battle_type", 0)) == 0
+        ):
             context = (
                 int(env_vars["map_bank"]),
                 int(env_vars["map_num"]),
@@ -1761,7 +1842,9 @@ class Rewards:
         scale = self._milestone_refire_scale("talk", key)
         if scale <= 0:
             return 0.0
-        paid = min(self.npc_talk_reward * scale, budget - self._talk_reward_paid_this_episode)
+        paid = min(
+            self.npc_talk_reward * scale, budget - self._talk_reward_paid_this_episode
+        )
         self._talk_reward_paid_this_episode += paid
         return paid
 
@@ -1816,7 +1899,9 @@ class Rewards:
             if now_bit == 1 and start_bit == 0:
                 self._flag_table_fired[flag_num] = True
                 if self._is_behind_start(flag_num):
-                    self.behind_flag_fire_step_log.append([int(flag_num), int(self.steps)])
+                    self.behind_flag_fire_step_log.append(
+                        [int(flag_num), int(self.steps)]
+                    )
                     continue
                 if is_recordable_checkpoint(flag_num):
                     paid = self._checkpoint_progress_bonus(flag_num)
@@ -1844,8 +1929,9 @@ class Rewards:
                     # revisit_novelty_scale in full; each subsequent one
                     # pays less) — see the note on _current_revisit_scale
                     # above for why.
-                    self._current_revisit_scale = self.revisit_novelty_scale / math.sqrt(
-                        1.0 + self._flag_reopens_this_episode
+                    self._current_revisit_scale = (
+                        self.revisit_novelty_scale
+                        / math.sqrt(1.0 + self._flag_reopens_this_episode)
                     )
                     self._flag_reopens_this_episode += 1
                     self._novel_cells_this_episode.clear()
@@ -1882,7 +1968,9 @@ class Rewards:
         # while "owned reached 2 for the first time this run" pays in full).
         reward = 0.0
         for t in range(prev_seen + 1, int(pokedex_seen) + 1):
-            reward += self.pokedex_seen_reward * self._milestone_refire_scale("pokedex_seen", t)
+            reward += self.pokedex_seen_reward * self._milestone_refire_scale(
+                "pokedex_seen", t
+            )
         # Owned rises are paid by _catch_progress (per confirmed wild catch)
         # when species_catch_reward_enabled — an owned rise is otherwise just
         # as likely to be an evolution as a catch.
@@ -1912,8 +2000,12 @@ class Rewards:
                     "step": int(self.steps),
                 }
             )
-        self._episode_max_pokedex_seen = max(self._episode_max_pokedex_seen, int(pokedex_seen))
-        self._episode_max_pokedex_owned = max(self._episode_max_pokedex_owned, int(pokedex_owned))
+        self._episode_max_pokedex_seen = max(
+            self._episode_max_pokedex_seen, int(pokedex_seen)
+        )
+        self._episode_max_pokedex_owned = max(
+            self._episode_max_pokedex_owned, int(pokedex_owned)
+        )
         return reward
 
     def _global_level_bonus(self, party_size, party_level):
@@ -1963,7 +2055,8 @@ class Rewards:
             return 0.0
         ranked = sorted((int(v) for v in live), reverse=True)
         cur = tuple(
-            ranked[k] if k < len(ranked) else 0 for k in range(1, max(1, self.party_depth_ranks))
+            ranked[k] if k < len(ranked) else 0
+            for k in range(1, max(1, self.party_depth_ranks))
         )
         prev = self._prev_depth_levels
         self._prev_depth_levels = (len(ranked), cur)
@@ -1993,10 +2086,14 @@ class Rewards:
                     "step": int(self.steps),
                 }
             )
-        self._episode_max_key_items = max(self._episode_max_key_items, int(key_items_count))
+        self._episode_max_key_items = max(
+            self._episode_max_key_items, int(key_items_count)
+        )
         reward = 0.0
         for t in range(prev_count + 1, int(key_items_count) + 1):
-            reward += self.key_item_pickup_reward * self._milestone_refire_scale("key_item", t)
+            reward += self.key_item_pickup_reward * self._milestone_refire_scale(
+                "key_item", t
+            )
         return reward
 
     def _battle_progress(self, env_vars):
@@ -2053,7 +2150,11 @@ class Rewards:
         reward = 0.0
         first_trainer_bonus = 0.0
 
-        if self._prev_battle_type is not None and self._prev_battle_type == 0 and cur_bt != 0:
+        if (
+            self._prev_battle_type is not None
+            and self._prev_battle_type == 0
+            and cur_bt != 0
+        ):
             n = self._battle_engaged_maps.get(decay_key, 0) + 1
             self._battle_engaged_maps[decay_key] = n
             reward += (
@@ -2068,15 +2169,18 @@ class Rewards:
                     seeded=self.episode_seeded
                 )
                 if self.episode_seeded:
-                    first_trainer_bonus = self.first_trainer_battle_seeded_reward / math.sqrt(
-                        1.0 + n_fired
+                    first_trainer_bonus = (
+                        self.first_trainer_battle_seeded_reward
+                        / math.sqrt(1.0 + n_fired)
                     )
                 else:
                     scale = max(
                         self.first_trainer_battle_honest_floor,
                         1.0 / math.sqrt(1.0 + n_fired),
                     )
-                    first_trainer_bonus = float(self.first_trainer_battle_reward) * scale
+                    first_trainer_bonus = (
+                        float(self.first_trainer_battle_reward) * scale
+                    )
                 if not self.visit_archive.first_trainer_battle_ever_fired():
                     self._discoveries_this_episode.append(
                         {
@@ -2089,7 +2193,11 @@ class Rewards:
         first_trainer_win_bonus = 0.0
         if cur_bt != 0:
             enemy_hp = int(env_vars.get("enemy_hp", 0))
-            if self._prev_enemy_hp is not None and self._prev_enemy_hp > 0 and enemy_hp == 0:
+            if (
+                self._prev_enemy_hp is not None
+                and self._prev_enemy_hp > 0
+                and enemy_hp == 0
+            ):
                 n = self._battle_won_maps.get(decay_key, 0) + 1
                 self._battle_won_maps[decay_key] = n
                 reward += (
@@ -2107,8 +2215,10 @@ class Rewards:
                     if not self._first_trainer_win_fired_this_episode:
                         self._first_trainer_win_fired_this_episode = True
                         self._first_trainer_win_pending = True
-                        n_win_fired = self.visit_archive.first_trainer_battle_win_fire_count(
-                            seeded=self.episode_seeded
+                        n_win_fired = (
+                            self.visit_archive.first_trainer_battle_win_fire_count(
+                                seeded=self.episode_seeded
+                            )
                         )
                         if self.episode_seeded:
                             first_trainer_win_bonus = (
@@ -2142,12 +2252,15 @@ class Rewards:
         if cur_bt == 2:
             headroom = max(
                 0.0,
-                self.trainer_battle_reward_episode_cap - self._battle_reward_paid_trainer,
+                self.trainer_battle_reward_episode_cap
+                - self._battle_reward_paid_trainer,
             )
             payable = min(reward, headroom)
             self._battle_reward_paid_trainer += payable
         else:
-            headroom = max(0.0, self.battle_reward_episode_cap - self._battle_reward_paid_wild)
+            headroom = max(
+                0.0, self.battle_reward_episode_cap - self._battle_reward_paid_wild
+            )
             payable = min(reward, headroom)
             self._battle_reward_paid_wild += payable
         return payable, first_trainer_bonus, first_trainer_win_bonus
@@ -2171,7 +2284,9 @@ class Rewards:
         n = self._catch_decay_maps.get(map_key, 0) + 1
         self._catch_decay_maps[map_key] = n
         raw = (
-            pending["delta"] * self.duplicate_catch_reward / (1 + self.battle_decay_coef * (n - 1))
+            pending["delta"]
+            * self.duplicate_catch_reward
+            / (1 + self.battle_decay_coef * (n - 1))
         )
         headroom = max(0.0, self.catch_reward_episode_cap - self._catch_reward_paid)
         reward = min(raw, headroom)
@@ -2242,7 +2357,10 @@ class Rewards:
             if cur_owned > self._pending_catch["owned_before"]:
                 reward += self._pay_species_catch(self._pending_catch["delta"])
                 self._pending_catch = None
-            elif self.steps - self._pending_catch["step"] >= self._CATCH_CLASSIFY_WINDOW_STEPS:
+            elif (
+                self.steps - self._pending_catch["step"]
+                >= self._CATCH_CLASSIFY_WINDOW_STEPS
+            ):
                 reward += self._pay_duplicate_catch(self._pending_catch)
                 self._pending_catch = None
 
@@ -2292,8 +2410,12 @@ class Rewards:
             self._episode_new_species_catches += 1
             if not self.species_catch_reward_enabled:
                 continue
-            scale = self._milestone_refire_scale("species_catch", self._episode_new_species_catches)
-            reward += self.species_catch_reward * max(self.species_catch_reward_floor, scale)
+            scale = self._milestone_refire_scale(
+                "species_catch", self._episode_new_species_catches
+            )
+            reward += self.species_catch_reward * max(
+                self.species_catch_reward_floor, scale
+            )
         return reward
 
     def _new_map_bonus(self, env_vars):
@@ -2344,18 +2466,26 @@ class Rewards:
                     {"type": "map", "key": [bank, num], "step": int(self.steps)}
                 )
         script_active = env_vars.get("script_active", False)
-        if map_key not in self._new_map_paid and (first_map_of_episode or not script_active):
+        if map_key not in self._new_map_paid and (
+            first_map_of_episode or not script_active
+        ):
             self._new_map_paid.add(map_key)
             new_bank = bank not in self.explored_banks
             self.explored_banks.add(bank)
             if not script_active:
                 if self.map_lifelong_decay:
                     reward += self.new_map_reward / math.sqrt(
-                        1.0 + self.visit_archive.map_count(bank, num, seeded=self.episode_seeded)
+                        1.0
+                        + self.visit_archive.map_count(
+                            bank, num, seeded=self.episode_seeded
+                        )
                     )
                     if new_bank:
                         reward += self.new_bank_reward / math.sqrt(
-                            1.0 + self.visit_archive.bank_count(bank, seeded=self.episode_seeded)
+                            1.0
+                            + self.visit_archive.bank_count(
+                                bank, seeded=self.episode_seeded
+                            )
                         )
                 else:
                     reward += self.new_map_reward
@@ -2373,7 +2503,9 @@ class Rewards:
         rung = map_rung_id(env_vars["map_bank"], env_vars["map_num"])
         if rung not in self.visit_archive.rc_targets():
             return 0.0
-        scale = self.competence_scale(rung) if self.checkpoint_competence_gating else 1.0
+        scale = (
+            self.competence_scale(rung) if self.checkpoint_competence_gating else 1.0
+        )
         return self.frontier_rung_entry_reward * scale
 
     def _frontier_novelty_bonus(self, env_vars):
@@ -2437,9 +2569,12 @@ class Rewards:
             return 0.0
         scale = self._current_revisit_scale if is_revisit else 1.0
         if self.frontier_lifelong_decay:
-            persistent_visits = self.visit_archive.count(mb, mn, x, y, seeded=self.episode_seeded)
+            persistent_visits = self.visit_archive.count(
+                mb, mn, x, y, seeded=self.episode_seeded
+            )
             lifelong_scale = self.frontier_lifelong_decay_floor + (
-                (1.0 - self.frontier_lifelong_decay_floor) / math.sqrt(1.0 + persistent_visits)
+                (1.0 - self.frontier_lifelong_decay_floor)
+                / math.sqrt(1.0 + persistent_visits)
             )
             reward = float(self.frontier_novelty_bonus) * scale * lifelong_scale
         else:
@@ -2616,7 +2751,10 @@ class Rewards:
             else 0.0
         )
         battle = (
-            min(1.0, self._battle_stagnation_steps / float(self._battle_stagnation_limit))
+            min(
+                1.0,
+                self._battle_stagnation_steps / float(self._battle_stagnation_limit),
+            )
             if self._battle_stagnation_limit > 0
             else 0.0
         )

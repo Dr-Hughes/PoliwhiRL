@@ -23,6 +23,7 @@ Pinned behaviours:
   stage's `goals` list is completely empty — reward no longer requires a
   human to have anticipated and configured that specific milestone.
 """
+
 import math
 import unittest
 import numpy as np
@@ -195,7 +196,9 @@ class TestBattleRewardCap(unittest.TestCase):
             )
         )
         rw.calculate_reward(_env_vars(battle_type=0), "")
-        r_wild, _ = rw.calculate_reward(_env_vars(battle_type=1), "")  # exhausts wild pool
+        r_wild, _ = rw.calculate_reward(
+            _env_vars(battle_type=1), ""
+        )  # exhausts wild pool
         self.assertAlmostEqual(float(r_wild), 10.0, places=4)
         rw.calculate_reward(_env_vars(battle_type=0), "")
         r_trainer, _ = rw.calculate_reward(_env_vars(battle_type=2), "")
@@ -283,7 +286,9 @@ class TestTrainerBattlePremium(unittest.TestCase):
         rw.calculate_reward(
             _env_vars(battle_type=2), ""
         )  # trainer n=1 on same map, NOT decayed by the wild fire
-        self.assertAlmostEqual(rw.get_episode_breakdown()["battle"], 3.0 + 3.0, places=4)
+        self.assertAlmostEqual(
+            rw.get_episode_breakdown()["battle"], 3.0 + 3.0, places=4
+        )
 
     def test_repeat_trainer_engagement_same_map_still_decays(self):
         rw = Rewards(
@@ -299,7 +304,53 @@ class TestTrainerBattlePremium(unittest.TestCase):
         rw.calculate_reward(_env_vars(battle_type=2), "")  # trainer n=1: pays 3.0
         rw.calculate_reward(_env_vars(battle_type=0), "")
         rw.calculate_reward(_env_vars(battle_type=2), "")  # trainer n=2
-        self.assertAlmostEqual(rw.get_episode_breakdown()["battle"], 3.0 + 3.0 / 1.2, places=4)
+        self.assertAlmostEqual(
+            rw.get_episode_breakdown()["battle"], 3.0 + 3.0 / 1.2, places=4
+        )
+
+    def test_battle_decay_persists_across_episodes(self):
+        """The decay counters are run-wide, not per-episode: every episode
+        resets to the same save, so a per-episode reset let the same solved
+        trainer battles pay near-full again each episode (the post_falkner_v8
+        battle-reward farm). A repeat engagement in the next episode must stay
+        decayed."""
+        rw = Rewards(
+            _base_config(
+                battle_engagement_reward=3.0,
+                battle_decay_coef=0.2,
+                trainer_battle_premium_multiplier=1.0,
+                first_trainer_battle_reward=0.0,
+                first_trainer_battle_seeded_reward=0.0,
+            )
+        )
+        rw.calculate_reward(_env_vars(battle_type=0), "")
+        rw.calculate_reward(_env_vars(battle_type=2), "")  # episode 1, n=1: 3.0
+        rw.start_new_episode()
+        rw.calculate_reward(_env_vars(battle_type=0), "")
+        r, _ = rw.calculate_reward(_env_vars(battle_type=2), "")  # episode 2, n=2
+        self.assertAlmostEqual(float(r), 3.0 / 1.2, places=4)
+
+    def test_shared_battle_decay_survives_recreated_rewards(self):
+        """env.reset() recreates Rewards every episode, so the decay counters
+        must live on an env-owned dict passed into each instance (as
+        visit_archive does). A freshly constructed Rewards sharing that dict
+        must still decay a repeat engagement from the previous episode."""
+        shared = {"engaged": {}, "won": {}}
+        cfg = _base_config(
+            battle_engagement_reward=3.0,
+            battle_decay_coef=0.2,
+            trainer_battle_premium_multiplier=1.0,
+            first_trainer_battle_reward=0.0,
+            first_trainer_battle_seeded_reward=0.0,
+        )
+        rw1 = Rewards(dict(cfg), battle_decay=shared)
+        rw1.calculate_reward(_env_vars(battle_type=0), "")
+        rw1.calculate_reward(_env_vars(battle_type=2), "")  # episode 1, n=1: 3.0
+        rw2 = Rewards(dict(cfg), battle_decay=shared)  # recreated on reset
+        rw2.start_new_episode()
+        rw2.calculate_reward(_env_vars(battle_type=0), "")
+        r, _ = rw2.calculate_reward(_env_vars(battle_type=2), "")  # episode 2, n=2
+        self.assertAlmostEqual(float(r), 3.0 / 1.2, places=4)
 
 
 class TestFirstTrainerBattleReward(unittest.TestCase):
@@ -312,14 +363,18 @@ class TestFirstTrainerBattleReward(unittest.TestCase):
         rw = Rewards(_base_config(first_trainer_battle_reward=40.0))
         rw.calculate_reward(_env_vars(battle_type=0), "")
         rw.calculate_reward(_env_vars(battle_type=1), "")
-        self.assertAlmostEqual(rw.get_episode_breakdown()["first_trainer_battle"], 0.0, places=4)
+        self.assertAlmostEqual(
+            rw.get_episode_breakdown()["first_trainer_battle"], 0.0, places=4
+        )
 
     def test_trainer_battle_fires_full_reward_when_never_fired_before(self):
         rw = Rewards(_base_config(first_trainer_battle_reward=40.0))
         rw.calculate_reward(_env_vars(battle_type=0), "")
         r, _ = rw.calculate_reward(_env_vars(battle_type=2), "")
         self.assertAlmostEqual(float(r), 40.0, places=4)
-        self.assertAlmostEqual(rw.get_episode_breakdown()["first_trainer_battle"], 40.0, places=4)
+        self.assertAlmostEqual(
+            rw.get_episode_breakdown()["first_trainer_battle"], 40.0, places=4
+        )
 
     def test_does_not_refire_within_same_episode(self):
         rw = Rewards(_base_config(first_trainer_battle_reward=40.0))
@@ -327,7 +382,9 @@ class TestFirstTrainerBattleReward(unittest.TestCase):
         rw.calculate_reward(_env_vars(battle_type=2), "")  # fires
         rw.calculate_reward(_env_vars(battle_type=0), "")  # battle ends
         rw.calculate_reward(_env_vars(battle_type=2), "")  # re-enter, same episode
-        self.assertAlmostEqual(rw.get_episode_breakdown()["first_trainer_battle"], 40.0, places=4)
+        self.assertAlmostEqual(
+            rw.get_episode_breakdown()["first_trainer_battle"], 40.0, places=4
+        )
 
     def test_bypasses_battle_reward_episode_cap(self):
         rw = Rewards(
@@ -363,7 +420,9 @@ class TestFirstTrainerBattleHonestSeededDecay(unittest.TestCase):
             pokedex_owned_max=0,
             level_max=0,
             key_items_max=0,
-            first_trainer_battle_fired=rw1.get_milestone_state()["first_trainer_battle_fired"],
+            first_trainer_battle_fired=rw1.get_milestone_state()[
+                "first_trainer_battle_fired"
+            ],
             checkpoint_seeded=False,
         )
 
@@ -411,7 +470,9 @@ class TestFirstTrainerBattleDiscoveryAndDomain(unittest.TestCase):
 
     def test_fire_counts_survive_state_round_trip(self):
         archive = VisitArchive()
-        rw = Rewards(_base_config(first_trainer_battle_reward=40.0), visit_archive=archive)
+        rw = Rewards(
+            _base_config(first_trainer_battle_reward=40.0), visit_archive=archive
+        )
         rw.calculate_reward(_env_vars(battle_type=0), "")
         rw.calculate_reward(_env_vars(battle_type=2), "")
         archive.merge_milestones(
@@ -420,7 +481,9 @@ class TestFirstTrainerBattleDiscoveryAndDomain(unittest.TestCase):
             pokedex_owned_max=0,
             level_max=0,
             key_items_max=0,
-            first_trainer_battle_fired=rw.get_milestone_state()["first_trainer_battle_fired"],
+            first_trainer_battle_fired=rw.get_milestone_state()[
+                "first_trainer_battle_fired"
+            ],
             checkpoint_seeded=False,
         )
         replica = VisitArchive()
@@ -550,7 +613,9 @@ class TestAlwaysOnMilestones(unittest.TestCase):
         re-pay it every episode."""
         flags = _set_flag(_zero_flags(), 26)
         rw = Rewards(_base_config(flag_progress_reward=500, goals=[]))
-        rw.calculate_reward(_env_vars(story_flags=flags), "")  # seeds baseline as already-true
+        rw.calculate_reward(
+            _env_vars(story_flags=flags), ""
+        )  # seeds baseline as already-true
         r, _ = rw.calculate_reward(_env_vars(story_flags=flags), "")
         self.assertAlmostEqual(float(r), 0.0, places=4)
 
@@ -589,9 +654,15 @@ class TestDuplicateCatchReward(unittest.TestCase):
 
     def test_new_species_catch_pays_nothing_from_this_channel(self):
         rw = Rewards(_base_config(duplicate_catch_reward=20.0))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=2), "")
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=2), ""
+        )
         # pokedex_owned already rose in the same step as the catch, so the
         # very next call resolves it as new-species.
         r, _ = rw.calculate_reward(
@@ -603,10 +674,18 @@ class TestDuplicateCatchReward(unittest.TestCase):
 
     def test_duplicate_species_catch_pays_the_small_reward(self):
         rw = Rewards(_base_config(duplicate_catch_reward=20.0))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
-        r = _settle_pending_catch(rw, battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1)
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
+        r = _settle_pending_catch(
+            rw, battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1
+        )
         self.assertAlmostEqual(float(r), 20.0, places=4)
         counts = rw.get_episode_event_counts()
         self.assertEqual(counts["catches"], 1)
@@ -621,11 +700,19 @@ class TestDuplicateCatchReward(unittest.TestCase):
         duplicate; the deferred classification window must still catch it
         as new before giving up."""
         rw = Rewards(_base_config(duplicate_catch_reward=20.0))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
         # Catch lands here; pokedex_owned hasn't ticked up yet this step.
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
         # pokedex_owned only rises two steps after the catch was detected.
         r, _ = rw.calculate_reward(
             _env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=2), ""
@@ -640,7 +727,9 @@ class TestDuplicateCatchReward(unittest.TestCase):
         pickup, the Mystery Egg hand-in, a trade) must never be mistaken
         for a catch."""
         rw = Rewards(_base_config(duplicate_catch_reward=20.0))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
         r, _ = rw.calculate_reward(
             _env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
         )
@@ -653,8 +742,12 @@ class TestDuplicateCatchReward(unittest.TestCase):
         """You cannot catch a trainer's Pokémon — battle_type == 2 party
         changes (e.g. a swap/heal quirk) must not pay or count."""
         rw = Rewards(_base_config(duplicate_catch_reward=20.0))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=2, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=2, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
         r, _ = rw.calculate_reward(
             _env_vars(battle_type=2, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
         )
@@ -663,31 +756,61 @@ class TestDuplicateCatchReward(unittest.TestCase):
 
     def test_decays_on_repeated_duplicate_catches_same_map(self):
         rw = Rewards(_base_config(duplicate_catch_reward=20.0, battle_decay_coef=0.2))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
-        r1 = _settle_pending_catch(rw, battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1)
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(3, 5, 20, 0), pokedex_owned=1), "")
-        r2 = _settle_pending_catch(rw, battle_type=1, party_info=(3, 5, 20, 0), pokedex_owned=1)
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
+        r1 = _settle_pending_catch(
+            rw, battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(3, 5, 20, 0), pokedex_owned=1), ""
+        )
+        r2 = _settle_pending_catch(
+            rw, battle_type=1, party_info=(3, 5, 20, 0), pokedex_owned=1
+        )
         self.assertAlmostEqual(float(r1), 20.0, places=4)
         self.assertAlmostEqual(float(r2), 20.0 / 1.2, places=4)
 
     def test_total_duplicate_catch_reward_capped_per_episode(self):
-        rw = Rewards(_base_config(duplicate_catch_reward=20.0, catch_reward_episode_cap=25.0))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
+        rw = Rewards(
+            _base_config(duplicate_catch_reward=20.0, catch_reward_episode_cap=25.0)
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
         rw.calculate_reward(
             _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
         )  # +20 once settled, cap now has 5 left
-        _settle_pending_catch(rw, battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1)
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
+        _settle_pending_catch(
+            rw, battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
         rw.calculate_reward(
             _env_vars(battle_type=1, party_info=(3, 5, 20, 0), pokedex_owned=1), ""
         )  # wants 20/1.2=16.67, only 5 left
-        r2 = _settle_pending_catch(rw, battle_type=1, party_info=(3, 5, 20, 0), pokedex_owned=1)
+        r2 = _settle_pending_catch(
+            rw, battle_type=1, party_info=(3, 5, 20, 0), pokedex_owned=1
+        )
         self.assertAlmostEqual(float(r2), 5.0, places=4)
         self.assertAlmostEqual(rw.get_episode_breakdown()["catch"], 25.0, places=4)
 
@@ -699,10 +822,18 @@ class TestDuplicateCatchReward(unittest.TestCase):
         Rewards._battle_progress's own _prev_battle_type (see
         Rewards._catch_progress docstring)."""
         rw = Rewards(_base_config(duplicate_catch_reward=20.0))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
-        r = _settle_pending_catch(rw, battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1)
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
+        r = _settle_pending_catch(
+            rw, battle_type=0, party_info=(2, 5, 20, 0), pokedex_owned=1
+        )
         self.assertAlmostEqual(float(r), 20.0, places=4)
         counts = rw.get_episode_event_counts()
         self.assertEqual(counts["catches"], 1)
@@ -717,9 +848,15 @@ class TestDuplicateCatchReward(unittest.TestCase):
                 catch_reward_episode_cap=60.0,
             )
         )
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
-        r = _settle_pending_catch(rw, battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1)
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
+        r = _settle_pending_catch(
+            rw, battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1
+        )
         self.assertAlmostEqual(float(r), 20.0, places=4)
         bd = rw.get_episode_breakdown()
         self.assertAlmostEqual(bd["battle"], 0.0, places=4)
@@ -766,7 +903,9 @@ class TestFirstTrainerBattleWinReward(unittest.TestCase):
         rw.calculate_reward(_env_vars(battle_type=2, enemy_hp=0), "")  # fires
         rw.calculate_reward(_env_vars(battle_type=0), "")
         rw.calculate_reward(_env_vars(battle_type=2, enemy_hp=50), "")
-        rw.calculate_reward(_env_vars(battle_type=2, enemy_hp=0), "")  # second win, same ep
+        rw.calculate_reward(
+            _env_vars(battle_type=2, enemy_hp=0), ""
+        )  # second win, same ep
         self.assertAlmostEqual(
             rw.get_episode_breakdown()["first_trainer_battle_win"], 50.0, places=4
         )
@@ -849,7 +988,9 @@ class TestFirstTrainerBattleWinDiscoveryAndDomain(unittest.TestCase):
         rw.calculate_reward(_env_vars(battle_type=2, enemy_hp=50), "")
         rw.calculate_reward(_env_vars(battle_type=2, enemy_hp=0), "")
         discoveries = rw.get_discoveries()
-        self.assertTrue(any(d["type"] == "first_trainer_battle_win" for d in discoveries))
+        self.assertTrue(
+            any(d["type"] == "first_trainer_battle_win" for d in discoveries)
+        )
 
     def test_counted_in_progressed_domains_as_battle(self):
         rw = Rewards(_base_config(first_trainer_battle_win_reward=50.0))
@@ -863,7 +1004,9 @@ class TestFirstTrainerBattleWinDiscoveryAndDomain(unittest.TestCase):
 
     def test_fire_counts_survive_state_round_trip(self):
         archive = VisitArchive()
-        rw = Rewards(_base_config(first_trainer_battle_win_reward=50.0), visit_archive=archive)
+        rw = Rewards(
+            _base_config(first_trainer_battle_win_reward=50.0), visit_archive=archive
+        )
         rw.calculate_reward(_env_vars(battle_type=0), "")
         rw.calculate_reward(_env_vars(battle_type=2, enemy_hp=50), "")
         rw.calculate_reward(_env_vars(battle_type=2, enemy_hp=0), "")
@@ -917,9 +1060,15 @@ class TestEpisodeEventCounts(unittest.TestCase):
 
     def test_resets_on_new_episode(self):
         rw = Rewards(_base_config(duplicate_catch_reward=20.0))
-        rw.calculate_reward(_env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), "")
-        rw.calculate_reward(_env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), "")
+        rw.calculate_reward(
+            _env_vars(battle_type=0, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(1, 5, 20, 0), pokedex_owned=1), ""
+        )
+        rw.calculate_reward(
+            _env_vars(battle_type=1, party_info=(2, 5, 20, 0), pokedex_owned=1), ""
+        )
         self.assertEqual(rw.get_episode_event_counts()["catches"], 1)
         rw.start_new_episode()
         self.assertEqual(rw.get_episode_event_counts()["catches"], 0)
