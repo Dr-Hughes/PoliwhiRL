@@ -352,9 +352,17 @@ def build_config(config_path: str, overrides: dict | None = None) -> dict:
 
 
 class Game:
-    def __init__(self, config_path: str, display: bool = False, state_path: str | None = None):
-        overrides = {"state_path": state_path} if state_path else None
-        self.config = build_config(config_path, overrides)
+    def __init__(
+        self,
+        config_path: str,
+        display: bool = False,
+        state_path: str | None = None,
+        overrides: dict | None = None,
+    ):
+        merged = dict(overrides or {})
+        if state_path:
+            merged["state_path"] = state_path
+        self.config = build_config(config_path, merged or None)
         self.env = PyBoyEnvironment(self.config, force_window=display)
         self.warps = self.env._collision_field  # .warps(bank, num)
         self.obs = self.env.get_observation()

@@ -1,0 +1,37 @@
+{
+    "extends": "post_falkner_v8.json",
+
+    "output_base_dir": "./Training Outputs/post_egg_v9/",
+
+    "load_checkpoint": "",
+    "warm_start_from": "./Training Outputs/post_falkner_v8/Checkpoints",
+    "warm_start_archive": "./Training Outputs/post_falkner_v8/Checkpoints/info.pth",
+    "warm_start_reset_value_head": false,
+    "warm_start_curriculum": false,
+    "checkpoint_story_rank_from": "./Training Outputs/post_falkner_v8/Checkpoints/info.pth",
+
+    "state_path": "./emu_files/states/post_falkner.state",
+    "probe_state_path": "./emu_files/states/start.state",
+
+    "reset_reward_scaler_on_load": false,
+
+    "sil_demo_fraction": 0.1,
+    "sil_demo_files": ["./Training Outputs/llm_demos/post_egg_v9/*.npz"],
+
+    "num_rollouts": 6000,
+
+    "story_milestones": [
+        {"type": "flag", "flag_num": 45, "label": "Got Togepi Egg From Elm's Aide", "reward": 60},
+        {"type": "map", "map_bank": 10, "map_num": 13, "label": "Reached Route 32 Pokémon Centre", "reward": 100},
+        {"type": "map", "map_bank": 3, "map_num": 37, "label": "Reached Union Cave", "reward": 150},
+        {"type": "map", "map_bank": 8, "map_num": 6, "label": "Reached Route 33", "reward": 150},
+        {"type": "map", "map_bank": 8, "map_num": 7, "label": "Reached Azalea Town", "reward": 200},
+        {"type": "map", "map_bank": 8, "map_num": 4, "label": "Entered Kurt's House", "reward": 50},
+        {"type": "map", "map_bank": 3, "map_num": 40, "label": "Entered Slowpoke Well", "reward": 200},
+        {"type": "map", "map_bank": 3, "map_num": 41, "label": "Reached Slowpoke Well B2F", "reward": 100},
+        {"type": "flag", "flag_num": 43, "label": "Cleared Slowpoke Well", "reward": 200},
+        {"type": "trainer", "trainer_class": 3, "label": "Battled Bugsy", "reward": 300},
+        {"type": "flag", "flag_num": 1214, "label": "Beat Bugsy (Gym 2)", "reward": 200},
+        {"type": "map", "map_bank": 11, "map_num": 2, "label": "Reached Goldenrod City", "reward": 300}
+    ]
+}
